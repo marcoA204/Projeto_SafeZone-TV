@@ -115,51 +115,62 @@ def escutar_serial():
             if serial_inst and serial_inst.in_waiting:
                 linha = serial_inst.readline().decode('utf-8', errors='ignore').strip()
                 if linha:
-                    # Atualiza heartbeat (Regra 1)
+                    # 1. Heartbeat/Watchdog da Tag (Regra 1)
                     ultima_leitura_tag = time.time()
                     if not dados_sistema["tag_conectada"]:
                         dados_sistema["tag_conectada"] = True
                         adicionar_log("Tag Reconectada e enviando sinal.")
 
-                    # Simulação de Leitura de Bateria (Regra 5)
-                    if linha.startswith("BATT:"):
-                        try:
-                            dados_sistema["bateria_tag"] = int(linha.split(":")[1])
-                            if dados_sistema["bateria_tag"] <= 20:
-                                adicionar_log(f"AVISO: Bateria da Tag fraca ({dados_sistema['bateria_tag']}%)")
-                        except: pass
-                        
-                    # Simulação de Distância para o Radar (Ex: "DIST:1.5")
-                    if linha.startswith("DIST:"):
-                        try:
-                            dist = float(linha.split(":")[1])
-                            dados_sistema["distancia_cm"] = int(dist * 100) # Converte para cm
-                        except: pass
-
                     dados_sistema["ultimo_codigo_ir"] = linha
                     agora = time.time()
 
-                    # Regra 2: Cooldown Anti-Flood (5 segundos) e Zona Amarela
-                    if "0xFD020707" in linha or "FD020707" in linha:
-                        if not dados_sistema["modo_pais"] and (agora - ultimo_comando_ir > 5):
+                    # 2. Leitura da Bateria (Ex: "BATT:85" isolado ou dentro de pacote)
+                    if "BATT:" in linha:
+                        try:
+                            parte_batt = [p for p in linha.split("|") if "BATT:" in p][0]
+                            dados_sistema["bateria_tag"] = int(parte_batt.split(":")[1])
+                            if dados_sistema["bateria_tag"] <= 20:
+                                adicionar_log(f"AVISO: Bateria da Tag fraca ({dados_sistema['bateria_tag']}%)")
+                        except Exception:
+                            pass
+
+                    # 3. Leitura Flexível da Distância (Trata "STATUS|DIST:149|TV:LIGADA" e "DIST:1.5")
+                    if "DIST:" in linha:
+                        try:
+                            # Isola a sub-string que contém "DIST:"
+                            parte_dist = [p for p in linha.split("|") if "DIST:" in p][0]
+                            val_str = parte_dist.split(":")[1].replace("cm", "").strip()
+                            val_num = float(val_str)
+                            
+                            # Se o valor vier em metros (ex: 1.5), converte para cm (150). Se já vier em cm (ex: 149), usa direto.
+                            if val_num < 20:
+                                dados_sistema["distancia_cm"] = int(val_num * 100)
+                            else:
+                                dados_sistema["distancia_cm"] = int(val_num)
+                        except Exception:
+                            pass
+
+                    # 4. Lógica de Decisão e Eventos (Histerese + Cooldown)
+                    if "PERIGO" in linha or "0xFD020707" in linha or "FD020707" in linha:
+                        if not dados_sistema["modo_pais"] and (agora - ultimo_comando_ir > 3):
                             dados_sistema["estado_tv"] = "DESLIGADA"
                             dados_sistema["crianca_proxima"] = True
                             dados_sistema["alertas_hoje"] += 1
                             ultimo_comando_ir = agora
-                            adicionar_log("ALERTA: Criança na Zona Vermelha! TV Desligada.")
+                            adicionar_log("ALERTA: Criança na Zona Vermelha! Comando IR enviado à TV.")
                     elif "FRONTEIRA" in linha or "AMARELA" in linha:
-                        # Nova Regra: Histerese Visual (Zona Amarela)
                         if not dados_sistema["modo_pais"] and dados_sistema["estado_tv"] != "DESLIGADA":
                             dados_sistema["estado_tv"] = "ALERTA"
                             adicionar_log("Criança na Zona Amarela. Aguardando recuo.")
-                    elif "SEGURA" in linha:
-                        if (dados_sistema["crianca_proxima"] or dados_sistema["estado_tv"] == "ALERTA") and (agora - ultimo_comando_ir > 5):
+                    elif "SEGURA" in linha or "RELIGAR" in linha:
+                        if (dados_sistema["crianca_proxima"] or dados_sistema["estado_tv"] != "LIGADA") and (agora - ultimo_comando_ir > 3):
                             dados_sistema["estado_tv"] = "LIGADA"
                             dados_sistema["crianca_proxima"] = False
                             ultimo_comando_ir = agora
-                            adicionar_log("Distância Segura reestabelecida. TV Ligar.")
+                            adicionar_log("Distância Segura reestabelecida. TV autorizada a ligar.")
+
         except Exception as e:
-            # Regra 4: Auto-Recovery Serial
+            # Regra 4: Resiliência e Auto-Recovery Serial
             dados_sistema["status_conexao"] = "Tentando reconectar..."
             adicionar_log("Conexão serial perdida. Tentando reconectar...")
             time.sleep(2)
@@ -168,9 +179,9 @@ def escutar_serial():
                 serial_inst = serial.Serial(porta, 9600, timeout=1)
                 dados_sistema["status_conexao"] = "Conectado"
                 adicionar_log("Reconexão serial bem-sucedida.")
-            except:
+            except Exception:
                 pass
-        time.sleep(0.1)
+        time.sleep(0.05)
 
 @app.route('/api/toggle_noturno', methods=['POST'])
 def toggle_noturno():
