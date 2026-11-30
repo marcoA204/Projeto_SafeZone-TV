@@ -1,216 +1,357 @@
+/*
+ * SafeZone TV - lógica do dashboard
+ * ---------------------------------
+ * A cada 500 ms busca /api/status (estado mantido pelo app.py a partir das
+ * linhas da serial) e atualiza as 4 abas. Nenhum número da tela é fixo:
+ * cada um vem de um campo do JSON, comentado onde é usado.
+ */
+
+// Últimos limites recebidos do servidor (usados no radar e na calibração)
+let limites = { red: 120, green: 180 };
+let calibracaoAtual = 120;
+
+// ---------------------------------------------------------------------
+// Utilidades
+// ---------------------------------------------------------------------
+async function postJSON(url, corpo) {
+    const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(corpo || {})
+    });
+    let data = {};
+    try { data = await res.json(); } catch (e) { /* resposta sem JSON */ }
+    return { ok: res.ok, data };
+}
+
+function setToggle(id, ativo) {
+    const el = document.getElementById(id);
+    if (el) el.classList.toggle('active', !!ativo);
+}
+
+// Mesmas faixas de classificar_rssi() no app.py
+function classificarRSSI(rssi) {
+    if (rssi === null || rssi === undefined) return 'N/D';
+    if (rssi >= -60) return 'Excelente';
+    if (rssi >= -75) return 'Bom';
+    if (rssi >= -85) return 'Fraco';
+    return 'Muito fraco';
+}
+
+function formatarDuracao(segundos) {
+    const h = Math.floor(segundos / 3600);
+    const m = Math.floor((segundos % 3600) / 60);
+    return h > 0 ? `${h}h ${m}m` : `${m}m`;
+}
+
+const metros = cm => (cm / 100).toFixed(1);
+
+// ---------------------------------------------------------------------
+// Conexão
+// ---------------------------------------------------------------------
 async function carregarPortas() {
     const res = await fetch('/api/portas');
     const portas = await res.json();
     const select = document.getElementById('select-porta');
     select.innerHTML = '<option value="">Selecione a Porta COM</option>';
     portas.forEach(p => {
-        select.innerHTML += `<option value="${p}">${p}</option>`;
+        const opt = document.createElement('option');
+        opt.value = p;
+        opt.textContent = p;
+        select.appendChild(opt);
     });
 }
 
 async function conectarHardware() {
     const porta = document.getElementById('select-porta').value;
-    if (!porta) return alert("Selecione a porta serial!");
-
-    const res = await fetch('/api/conectar', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ porta: porta })
-    });
-    const data = await res.json();
+    const btn = document.getElementById('btn-conectar');
+    // Só exige porta quando vamos CONECTAR (o botão também desconecta)
+    if (btn.textContent === 'Conectar' && !porta) return alert("Selecione a porta serial!");
+    const { data } = await postJSON('/api/conectar', { porta });
     if (!data.sucesso) alert("Erro ao conectar: " + data.erro);
+    atualizarDashboard();
 }
 
-async function toggleModoPais() {
-    const res = await fetch('/api/toggle_modo_pais', { method: 'POST' });
-    const data = await res.json();
-    const btn = document.getElementById('toggle-pais');
+// ---------------------------------------------------------------------
+// Toggles (cada um também envia um comando à central; ver app.py)
+// ---------------------------------------------------------------------
+async function toggleModoPais() {          // BYPASS:ON/OFF
+    const { data } = await postJSON('/api/toggle_modo_pais');
+    setToggle('toggle-pais', data.modo_pais);
+}
+
+async function toggleBuzzer() {            // BUZZER:ON/OFF
+    const { data } = await postJSON('/api/toggle_buzzer');
+    setToggle('toggle-buzzer', data.buzzer_ativo);
+}
+
+async function toggleNoturno() {           // CFG:RED=..;GREEN=.. (+50 cm)
+    const { data } = await postJSON('/api/toggle_noturno');
+    setToggle('toggle-noturno', data.perfil_noturno);
+}
+
+// ---------------------------------------------------------------------
+// Atualização periódica
+// ---------------------------------------------------------------------
+function montarAlertas(data) {
+    const alertas = [];
+    const conectado = data.status_conexao === 'Conectado';
+
+    if (data.status_conexao.startsWith('Reconectando')) {
+        alertas.push(['warning', `🔄 ${data.status_conexao} Conexão serial perdida.`]);
+    } else if (data.status_conexao === 'Falha na conexão') {
+        alertas.push(['danger', '❌ Falha na conexão: o auto-recovery desistiu. Reconecte manualmente.']);
+    }
+    if (conectado && !data.tag_conectada) {
+        const ha = data.ultima_linha_ha_s !== null ? ` (última leitura há ${Math.round(data.ultima_linha_ha_s)} s)` : '';
+        alertas.push(['danger', `📡 Tag sem sinal${ha}. A proteção está cega!`]);
+    }
+    if (data.bateria_tag !== null && data.bateria_tag < data.bateria_baixa) {
+        alertas.push(['danger', `🔋 Bateria da tag baixa: ${data.bateria_tag}%. Troque a bateria.`]);
+    }
     if (data.modo_pais) {
-        btn.classList.add('active');
-    } else {
-        btn.classList.remove('active');
+        alertas.push(['info', '🛡️ Modo Pais ativo: a TV não será desligada.']);
     }
-}
 
-async function toggleBuzzer() {
-    const res = await fetch('/api/toggle_buzzer', { method: 'POST' });
-    const data = await res.json();
-    const btn = document.getElementById('toggle-buzzer');
-    if (data.buzzer_ativo) {
-        btn.classList.add('active');
-    } else {
-        btn.classList.remove('active');
-    }
+    const banner = document.getElementById('alert-banner');
+    banner.replaceChildren(...alertas.map(([tipo, texto]) => {
+        const div = document.createElement('div');
+        div.className = 'alert-item ' + tipo;
+        div.textContent = texto;
+        return div;
+    }));
+    document.getElementById('nav-alert-dot')
+        .classList.toggle('visible', alertas.some(([tipo]) => tipo !== 'info'));
 }
 
 async function atualizarDashboard() {
     try {
         const res = await fetch('/api/status');
         const data = await res.json();
+        limites = { red: data.limite_vermelho, green: data.limite_verde };
 
-        // 1. Status de Conexão e Bateria
+        // 1. Conexão (status_conexao) e bateria (campo BATT)
         const badge = document.getElementById('badge-status');
         badge.innerText = data.status_conexao;
         badge.className = 'status-badge';
         if (data.status_conexao === "Conectado") badge.classList.add('connected');
-        if (data.status_conexao === "Tentando reconectar...") badge.classList.add('reconnecting');
+        if (data.status_conexao.startsWith("Reconectando")) badge.classList.add('reconnecting');
+
+        // O botão vira "Desconectar" enquanto há conexão ou recovery em andamento
+        const ativo = data.status_conexao === 'Conectado' || data.status_conexao.startsWith('Reconectando');
+        document.getElementById('btn-conectar').textContent = ativo ? 'Desconectar' : 'Conectar';
 
         const badgeBat = document.getElementById('badge-bateria');
-        badgeBat.innerText = `🔋 ${data.bateria_tag}%`;
-        badgeBat.className = data.bateria_tag <= 20 ? 'status-badge danger' : 'status-badge connected';
+        if (data.bateria_tag === null) {
+            badgeBat.innerText = '🔋 --';
+            badgeBat.className = 'status-badge';
+        } else {
+            badgeBat.innerText = `🔋 ${data.bateria_tag}%`;
+            badgeBat.className = data.bateria_tag < data.bateria_baixa ? 'status-badge danger' : 'status-badge connected';
+        }
 
         const tagWarning = document.getElementById('tag-warning');
-        if (tagWarning) {
-            tagWarning.style.display = (!data.tag_conectada && data.status_conexao === "Conectado") ? 'block' : 'none';
-        }
+        tagWarning.style.display = (!data.tag_conectada && data.status_conexao === "Conectado") ? 'block' : 'none';
 
-        // 2. Radar de Proximidade
-        const distMetros = (data.distancia_cm / 100).toFixed(1);
-        document.getElementById('radar-valor').innerText = `${distMetros}m`;
+        montarAlertas(data);
 
+        // 2. Radar (campo DIST). Escala acompanha os limites calibrados.
         const radarFill = document.getElementById('radar-fill');
-        let porcentagem = (data.distancia_cm / 300) * 100;
-        if (porcentagem > 100) porcentagem = 100;
-        if (porcentagem < 5) porcentagem = 5;
-
-        radarFill.style.width = `${porcentagem}%`;
-
         radarFill.className = 'radar-bar-fill';
-        if (data.estado_tv === "DESLIGADA" || data.distancia_cm < 120) {
-            radarFill.classList.add('danger');
-        } else if (data.estado_tv === "ALERTA" || data.distancia_cm < 180) {
-            radarFill.classList.add('warning');
+        if (data.distancia_cm === null) {
+            document.getElementById('radar-valor').innerText = '--';
+            radarFill.style.width = '0%';
         } else {
-            radarFill.classList.add('safe');
+            document.getElementById('radar-valor').innerText = `${metros(data.distancia_cm)}m`;
+            const escala = Math.max(300, limites.green + 60);
+            const pct = Math.min(100, Math.max(5, (data.distancia_cm / escala) * 100));
+            radarFill.style.width = `${pct}%`;
+            if (data.zona === 'VERMELHA') radarFill.classList.add('danger');
+            else if (data.zona === 'AMARELA') radarFill.classList.add('warning');
+            else radarFill.classList.add('safe');
         }
 
-        const batDetalhe = document.getElementById('bateria-tag1-detalhe');
-        if (batDetalhe) batDetalhe.innerText = `${data.bateria_tag}%`;
-
-        const btnBuzzer = document.getElementById('toggle-buzzer');
-        if (btnBuzzer) {
-            if (data.buzzer_ativo) btnBuzzer.classList.add('active');
-            else btnBuzzer.classList.remove('active');
-        }
-
-        // 3. Card da TV com Histerese
+        // 3. Card da TV (estado_tv vem da central; zona é calculada no app.py)
         const tvCard = document.getElementById('tv-card');
         const tvStatus = document.getElementById('tv-status');
         const tvSub = document.getElementById('tv-subtext');
         const timerPais = document.getElementById('timer-pais');
-        const btnToggle = document.getElementById('toggle-pais');
+        setToggle('toggle-pais', data.modo_pais);
 
         if (data.modo_pais) {
-            btnToggle.classList.add('active');
             tvCard.className = "tv-card";
             tvStatus.innerText = "MODO PAIS ATIVO";
             tvSub.innerText = "Proteção suspensa";
-
             const min = Math.floor(data.tempo_restante_modo_pais / 60).toString().padStart(2, '0');
             const sec = (data.tempo_restante_modo_pais % 60).toString().padStart(2, '0');
             timerPais.innerText = `Ativo: ${min}:${sec} restantes`;
             timerPais.classList.add('active-timer');
         } else {
-            btnToggle.classList.remove('active');
             timerPais.innerText = "Desativa o bloqueio temporariamente";
             timerPais.classList.remove('active-timer');
 
-            if (data.estado_tv === "DESLIGADA") {
+            if (data.estado_tv === "DESLIGADA" && data.zona === 'AMARELA') {
+                // Histerese: na Amarela a TV continua desligada até a Verde
+                tvCard.className = "tv-card warning";
+                tvStatus.innerText = "TV DESLIGADA";
+                tvSub.innerText = `Aguardando recuo: volte para mais de ${metros(limites.green)} m`;
+            } else if (data.estado_tv === "DESLIGADA") {
                 tvCard.className = "tv-card danger";
                 tvStatus.innerText = "TV DESLIGADA";
                 tvSub.innerText = "⚠️ Criança muito próxima!";
-            } else if (data.estado_tv === "ALERTA") {
+            } else if (data.zona === 'AMARELA') {
                 tvCard.className = "tv-card warning";
-                tvStatus.innerText = "TV EM ALERTA";
-                tvSub.innerText = "Criança na fronteira - Aguardando recuo";
+                tvStatus.innerText = "TV LIGADA";
+                tvSub.innerText = "Criança na Zona Amarela - atenção";
             } else {
                 tvCard.className = "tv-card";
                 tvStatus.innerText = "TV LIGADA";
-                tvSub.innerText = "Distância da Criança: Segura";
+                tvSub.innerText = data.distancia_cm === null ? "Aguardando leitura da central" : "Distância da criança: segura";
             }
         }
 
-        // 4. ATUALIZAÇÃO DA ABA "STATS" (Estatísticas, IR e Logs)
-        const elemAlertas = document.getElementById('val-alertas');
-        if (elemAlertas) {
-            elemAlertas.innerText = data.alertas_hoje;
-        }
+        // 4. Aba Stats
+        document.getElementById('val-alertas').innerText = data.alertas_hoje;     // nº de EVENTO:PERIGO hoje
+        document.getElementById('val-ir').innerText = data.ultimo_codigo_ir;      // campo IR: do último EVENTO
 
-        const elemIR = document.getElementById('val-ir');
-        if (elemIR) {
-            let irExibicao = "Nenhum";
-            if (data.ultimo_codigo_ir && data.ultimo_codigo_ir !== "Nenhum") {
-                if (data.ultimo_codigo_ir.includes("0xFD020707") || data.ultimo_codigo_ir.includes("FD020707")) {
-                    irExibicao = "0xFD020707";
-                } else {
-                    irExibicao = data.ultimo_codigo_ir;
-                }
-            }
-            elemIR.innerText = irExibicao;
+        document.getElementById('val-tempo-seguro').innerText = formatarDuracao(data.tempo_seguro_s);
+        let msg = 'Nenhum dado ainda: conecte a central';
+        if (data.tempo_seguro_s > 0) {
+            msg = data.alertas_hoje === 0
+                ? 'Nenhuma aproximação perigosa hoje!'
+                : `${data.alertas_hoje} aproximação(ões) bloqueada(s) hoje`;
         }
+        document.getElementById('msg-tempo-seguro').innerText = msg;
 
+        // textContent (não innerHTML): o log contém texto vindo da serial
         const logList = document.getElementById('log-list');
-        if (logList && data.historico_log && data.historico_log.length > 0) {
-            logList.innerHTML = data.historico_log.map(item => `<div class="log-item">${item}</div>`).join('');
+        if (data.historico_log.length > 0) {
+            logList.replaceChildren(...data.historico_log.map(item => {
+                const div = document.createElement('div');
+                div.className = 'log-item';
+                div.textContent = item;
+                return div;
+            }));
         }
+
+        // 5. Aba Tags (heartbeat, BATT, RSSI)
+        const tagCard = document.getElementById('tag1-card');
+        const tagBadge = document.getElementById('tag1-badge');
+        tagCard.classList.toggle('ativa', data.tag_conectada);
+        tagCard.classList.toggle('sem-sinal', !data.tag_conectada);
+        tagBadge.textContent = data.tag_conectada ? 'Ativa' : 'Sem sinal';
+        tagBadge.className = 'status-badge' + (data.tag_conectada ? ' connected' : '');
+        document.getElementById('bateria-tag1-detalhe').innerText =
+            data.bateria_tag === null ? 'N/D (central não envia BATT)' : `${data.bateria_tag}%`;
+        document.getElementById('rssi-tag1').innerText =
+            data.rssi_dbm === null ? 'N/D (central não envia RSSI)' : `${data.rssi_dbm} dBm (${classificarRSSI(data.rssi_dbm)})`;
+        document.getElementById('ultima-leitura-tag1').innerText =
+            data.ultima_linha_ha_s === null ? '--' : `há ${data.ultima_linha_ha_s.toFixed(1)} s`;
+        setToggle('toggle-buzzer', data.buzzer_ativo);
+
+        // 6. Aba Ajustes (zonas em vigor)
+        setToggle('toggle-noturno', data.perfil_noturno);
+        calibracaoAtual = data.calibracao_cm;
+        const slider = document.getElementById('slider-calibracao');
+        if (document.activeElement !== slider) {   // não briga com o usuário arrastando
+            slider.value = calibracaoAtual;
+            atualizarLabelCalibracao(calibracaoAtual);
+        }
+        document.getElementById('zona-red').innerText = metros(limites.red);
+        document.getElementById('zona-amarela').innerText = `${metros(limites.red)}–${metros(limites.green)}`;
+        document.getElementById('zona-green').innerText = metros(limites.green);
+        document.getElementById('painel-sim').style.display = data.modo_simulacao ? 'block' : 'none';
 
     } catch (e) {
         console.error("Erro ao atualizar dashboard:", e);
     }
 }
 
-carregarPortas();
-setInterval(atualizarDashboard, 500);
-
-// Função para navegar entre as abas inferiores
+// ---------------------------------------------------------------------
+// Navegação entre abas
+// ---------------------------------------------------------------------
 function mudarTela(telaSelecionada) {
-    document.getElementById('tela-inicio').style.display = 'none';
-    document.getElementById('tela-stats').style.display = 'none';
-    document.getElementById('tela-tags').style.display = 'none';
-    document.getElementById('tela-ajustes').style.display = 'none';
-
-    document.getElementById('nav-inicio').classList.remove('active');
-    document.getElementById('nav-stats').classList.remove('active');
-    document.getElementById('nav-tags').classList.remove('active');
-    document.getElementById('nav-ajustes').classList.remove('active');
-
+    ['inicio', 'stats', 'tags', 'ajustes'].forEach(t => {
+        document.getElementById('tela-' + t).style.display = 'none';
+        document.getElementById('nav-' + t).classList.remove('active');
+    });
     document.getElementById('tela-' + telaSelecionada).style.display = 'flex';
     document.getElementById('nav-' + telaSelecionada).classList.add('active');
 }
 
-// Função para baixar o CSV
 function baixarLogs() {
     window.location.href = '/api/exportar_logs';
 }
 
-// --- Funções da Tela de Engenharia ---
+// ---------------------------------------------------------------------
+// Aba Ajustes / Engenharia
+// ---------------------------------------------------------------------
 function atualizarLabelCalibracao(valor) {
-    document.getElementById('label-calibracao').innerText = (valor / 100).toFixed(1) + 'm';
+    document.getElementById('label-calibracao').innerText = metros(valor) + 'm';
 }
 
 async function enviarCalibracao(valor) {
-    await fetch('/api/calibrar', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ limite: valor })
-    });
-}
-
-async function toggleNoturno() {
-    const res = await fetch('/api/toggle_noturno', { method: 'POST' });
-    const data = await res.json();
-    const btn = document.getElementById('toggle-noturno');
-    if (data.perfil_noturno) btn.classList.add('active');
-    else btn.classList.remove('active');
+    const erro = document.getElementById('erro-calibracao');
+    const { ok, data } = await postJSON('/api/calibrar', { limite: valor });
+    if (!ok) {
+        // Valor recusado pelo servidor: mostra o motivo e volta o slider
+        erro.textContent = data.erro || 'Calibração recusada.';
+        document.getElementById('slider-calibracao').value = calibracaoAtual;
+        atualizarLabelCalibracao(calibracaoAtual);
+    } else {
+        erro.textContent = '';
+    }
 }
 
 async function rodarDiagnostico() {
-    alert("Iniciando varredura. Acompanhe os resultados na aba 'Stats' (Histórico).");
-    await fetch('/api/diagnostico', { method: 'POST' });
+    const caixa = document.getElementById('diag-resultado');
+    caixa.style.display = 'flex';
+    caixa.replaceChildren(Object.assign(document.createElement('div'), { className: 'diag-titulo', textContent: 'Executando...' }));
+
+    const { data } = await postJSON('/api/diagnostico');
+    const icone = { PASS: '✅', WARN: '⚠️', FAIL: '❌' };
+    const titulo = document.createElement('div');
+    titulo.className = 'diag-titulo';
+    titulo.textContent = `${icone[data.resultado]} Pre-Flight Check: ${data.resultado}`;
+    const itens = data.checks.map(c => {
+        const div = document.createElement('div');
+        div.className = 'diag-item';
+        div.textContent = `${icone[c.status]} ${c.nome}`;
+        const det = document.createElement('small');
+        det.textContent = c.detalhe;
+        div.appendChild(det);
+        return div;
+    });
+    caixa.replaceChildren(titulo, ...itens);
 }
 
 async function simularFalha() {
     if (confirm("Isso vai derrubar a porta COM para testar a resiliência do sistema. Continuar?")) {
-        await fetch('/api/simular_falha', { method: 'POST' });
+        await postJSON('/api/simular_falha');
     }
 }
+
+// ---------------------------------------------------------------------
+// Painel do simulador (só em "python app.py --simulate")
+// ---------------------------------------------------------------------
+async function simComando(corpo) {
+    const { ok, data } = await postJSON('/api/sim', corpo);
+    document.getElementById('erro-sim').textContent = ok ? '' : (data.erro || 'Erro no simulador');
+    if (ok) setToggle('toggle-sim-auto', data.auto);
+    return ok;
+}
+
+function moverSim(valor) {
+    document.getElementById('label-sim-dist').innerText = metros(valor) + 'm';
+    simComando({ distancia: valor });   // mover o slider desliga o modo automático
+}
+
+function toggleSimAuto() {
+    const ativo = !document.getElementById('toggle-sim-auto').classList.contains('active');
+    simComando({ auto: ativo });
+}
+
+// ---------------------------------------------------------------------
+carregarPortas();
+atualizarDashboard();
+setInterval(atualizarDashboard, 500);
