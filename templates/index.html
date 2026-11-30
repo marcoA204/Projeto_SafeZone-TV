@@ -99,6 +99,21 @@
                 </div>
             </div>
 
+            <!-- Gráfico da distância (GET /api/historico_distancia): mostra a histerese em ação.
+                 Faixas = zonas em vigor; ● vermelho = EVENTO:PERIGO; ● verde = EVENTO:SEGURA -->
+            <div class="grafico-card">
+                <div class="log-title">DISTÂNCIA: ÚLTIMOS 2 MIN</div>
+                <svg id="grafico-dist" viewBox="0 0 300 130" role="img"
+                    aria-label="Gráfico da distância da criança nos últimos 2 minutos"></svg>
+                <div class="grafico-eixo"><span>-2 min</span><span><b style="color: #ef4444;">●</b> desligou&nbsp; <b style="color: #22c55e;">●</b> religou</span><span>agora</span></div>
+            </div>
+
+            <!-- Últimos 7 dias (GET /api/semana, salvo em safezone.db) -->
+            <div class="grafico-card">
+                <div class="log-title">ÚLTIMOS 7 DIAS</div>
+                <div id="semana-lista" class="semana-lista"></div>
+            </div>
+
             <!-- Histórico -->
             <div class="log-section">
                 <div class="log-title">HISTÓRICO DE AUDITORIA</div>

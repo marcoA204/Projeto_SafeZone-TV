@@ -56,6 +56,11 @@ Opções da linha de comando:
 | `--porta COM3` | conecta nessa porta ao iniciar (aceita `SIMULADOR`) |
 | `--host 0.0.0.0` | permite abrir o dashboard pelo celular na mesma rede (padrão: só este PC) |
 | `--web-port 5000` | porta HTTP |
+| `--pin 4321` | PIN exigido para **ativar** o Modo Pais (padrão `1234`; 5 erros seguidos bloqueiam por 60 s) |
+| `--db caminho.db` | arquivo do histórico (padrão: `safezone.db` ao lado do `app.py`) |
+| `--sem-db` | não grava nada em disco |
+
+O histórico fica salvo em `safezone.db` (SQLite). Se o app fechar ou travar no meio da demo, ao reabrir ele recupera **Proteções Hoje**, o tempo seguro, o log, a calibração, o Perfil Noturno e o buzzer. O Modo Pais **não** é restaurado, de propósito: ao reiniciar, a proteção volta.
 
 Para rodar o simulador sozinho: `python simulador.py` imprime as linhas no terminal, e `python simulador.py --porta COM11` escreve numa porta real (por exemplo, um par virtual do com0com).
 
@@ -102,6 +107,8 @@ Cada comando é uma linha ASCII terminada em `\n`. O app reenvia os três ao con
 | Stats | Proteções Hoje | nº de transições para DESLIGADA (`EVENTO:PERIGO`) no dia; zera à meia-noite |
 | Stats | Sinal IR | campo `IR:` do último EVENTO |
 | Stats | Tempo de tela segura | segundos do dia com a central conectada, a tag respondendo e a TV LIGADA |
+| Stats | Gráfico "últimos 2 min" | amostras de `DIST`; faixas = zonas em vigor; marcadores = `EVENTO:PERIGO` / `EVENTO:SEGURA` |
+| Stats | Últimos 7 dias | tabela `resumo_diario` do `safezone.db` (hoje vem do estado ao vivo) |
 | Tags | RSSI | campo `RSSI` (dBm): ≥ -60 Excelente, ≥ -75 Bom, ≥ -85 Fraco |
 | Ajustes | Pre-Flight Check | testa serial aberta, heartbeat < 10 s, DIST recente, bateria, RSSI e CFG enviado |
 
@@ -110,9 +117,9 @@ Cada comando é uma linha ASCII terminada em `\n`. O app reenvia os três ao con
 1. `python app.py` e conectar na COM da central. Se o hardware falhar, use o **plano B**: `python app.py --simulate` e a porta SIMULADOR.
 2. **Ajustes → Pre-Flight Check**: todos os itens com ✅. BATT e RSSI ficam ⚠️ se a central não envia esses campos.
 3. Aproximar a tag (ou girar o potenciômetro): a TV desliga, **Proteções Hoje** sobe 1 e o **Sinal IR** mostra `0xFD020707`.
-4. Recuar até a Amarela: a TV continua desligada ("Aguardando recuo"). Recuar até a Verde: ela religa.
-5. **Calibração** em 2,0 m: o log mostra `CFG:RED=200;GREEN=260`.
-6. **Modo Pais**: o log mostra `BYPASS:ON` e o timer de 1 h começa a contar.
+4. Recuar até a Amarela: a TV continua desligada ("Aguardando recuo"). Recuar até a Verde: ela religa. Na aba **Stats**, o gráfico mostra a linha cruzando as faixas, com os marcadores de "desligou" e "religou".
+5. **Calibração** em 2,0 m: o log mostra `CFG:RED=200;GREEN=260`, e as faixas do gráfico mudam.
+6. **Modo Pais**: digite um PIN errado (aparece "PIN incorreto" e fica registrado no log) e depois o certo (`1234`). O log mostra `BYPASS:ON` e o timer de 1 h começa a contar.
 7. **Simular Falha**: aparece "Reconectando (1/5)..." e o sistema reconecta sozinho.
 8. **Stats → Exportar Logs (CSV)**: o arquivo abre direto no Excel.
 

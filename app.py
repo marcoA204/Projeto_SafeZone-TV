@@ -57,20 +57,26 @@ Uso:
     python app.py --simulate         # adiciona a porta virtual SIMULADOR
     python app.py --porta COM3       # já conecta na COM3 ao iniciar
     python app.py --host 0.0.0.0     # acessível por outros aparelhos da rede
+    python app.py --pin 4321         # PIN para ativar o Modo Pais (padrão 1234)
+    python app.py --sem-db           # não grava histórico em disco (safezone.db)
 """
 
 import argparse
 import csv
+import hmac
 import io
 import math
+import os
 import threading
 import time
-from datetime import date, datetime
+from collections import deque
+from datetime import date, datetime, timedelta
 
 import serial
 import serial.tools.list_ports
 from flask import Flask, Response, jsonify, render_template, request
 
+from persistencia import Persistencia
 from simulador import SerialSimulada
 
 app = Flask(__name__)
@@ -89,8 +95,14 @@ DURACAO_MODO_PAIS_S = 3600      # 1 hora
 MAX_LOG = 200
 PORTA_SIMULADA = "SIMULADOR"
 ESPERA_RESET_UNO_S = 2.0        # abrir a porta reseta o Uno (DTR)
+JANELA_GRAFICO_S = 120          # gráfico de distância mostra os últimos 2 min
+SALVAR_A_CADA_S = 5             # contadores vão para o banco a cada 5 s
+MAX_TENTATIVAS_PIN = 5          # erros seguidos antes de bloquear o PIN
+BLOQUEIO_PIN_S = 60
 
 MODO_SIMULACAO = False          # definido por --simulate
+PIN_MODO_PAIS = "1234"          # definido por --pin (exigido para ATIVAR o Modo Pais)
+db = None                       # Persistencia (SQLite); None = sem persistência (testes)
 
 # ----------------------------------------------------------------------
 # Estado global (protegido por estado_lock)
@@ -134,6 +146,13 @@ conexao = {"parar": None, "thread": None}
 simulador_atual = None
 _monitor_iniciado = False
 
+# Amostras para o gráfico de distância: (epoch, cm, evento|None).
+# 0,5 s por linha -> 240 amostras cobrem a janela de 2 min. Protegido por estado_lock.
+historico_dist = deque(maxlen=int(JANELA_GRAFICO_S / 0.5))
+
+# Proteção do PIN contra tentativa e erro (protegido por estado_lock)
+pin_estado = {"erros": 0, "bloqueado_ate": 0.0}
+
 
 # ======================================================================
 # Utilidades
@@ -141,13 +160,58 @@ _monitor_iniciado = False
 def adicionar_log(mensagem):
     """Registra um evento no histórico de auditoria (mais recente primeiro)."""
     agora = datetime.now()
+    entrada = {"data": agora.strftime("%Y-%m-%d"), "hora": agora.strftime("%H:%M:%S"), "msg": mensagem}
     with estado_lock:
-        dados_sistema["historico_log"].insert(0, {
-            "data": agora.strftime("%Y-%m-%d"),
-            "hora": agora.strftime("%H:%M:%S"),
-            "msg": mensagem,
-        })
+        dados_sistema["historico_log"].insert(0, entrada)
         del dados_sistema["historico_log"][MAX_LOG:]
+    if db:
+        try:
+            db.registrar_evento(entrada["data"], entrada["hora"], mensagem)
+        except Exception as e:  # falha no disco nunca derruba o sistema
+            print(f"[persistência] erro ao gravar evento: {e}")
+
+
+# ======================================================================
+# Persistência (SQLite, ver persistencia.py)
+# ======================================================================
+CHAVES_CONFIG = ("calibracao_cm", "perfil_noturno", "buzzer_ativo")
+
+
+def salvar_estado():
+    """Grava os contadores do dia e a configuração no banco."""
+    if not db:
+        return
+    with estado_lock:
+        d = dados_sistema
+        resumo = (d["data_contadores"], d["alertas_hoje"], d["tempo_seguro_s"])
+        config = {k: d[k] for k in CHAVES_CONFIG}
+    try:
+        db.salvar_resumo(*resumo)
+        db.salvar_config(config)
+    except Exception as e:
+        print(f"[persistência] erro ao salvar estado: {e}")
+
+
+def carregar_estado():
+    """Restaura configuração, contadores de hoje e o histórico ao iniciar."""
+    if not db:
+        return
+    config = db.carregar_config()
+    hoje = date.today().isoformat()
+    resumo = db.resumo(hoje)
+    eventos = db.ultimos_eventos(MAX_LOG)
+    with estado_lock:
+        d = dados_sistema
+        if isinstance(config.get("calibracao_cm"), int) and CALIB_MIN <= config["calibracao_cm"] <= CALIB_MAX:
+            d["calibracao_cm"] = config["calibracao_cm"]
+        for chave in ("perfil_noturno", "buzzer_ativo"):
+            if isinstance(config.get(chave), bool):
+                d[chave] = config[chave]
+        recalcular_limites()
+        d["data_contadores"] = hoje
+        if resumo:
+            d["alertas_hoje"], d["tempo_seguro_s"] = resumo
+        d["historico_log"] = eventos
 
 
 def calcular_limites(calibracao_cm, noturno):
@@ -249,6 +313,9 @@ def processar_linha(linha, agora=None):
             d["distancia_cm"] = p["dist_cm"]
             d["ultima_dist_ts"] = agora
             d["zona"] = calcular_zona(p["dist_cm"], d["limite_vermelho"], d["limite_verde"])
+            # Amostra para o gráfico; eventos viram marcadores
+            evento = p["tipo"] if p["tipo"] in ("PERIGO", "SEGURA") else None
+            historico_dist.append((agora, p["dist_cm"], evento))
 
         if p["batt"] is not None:
             anterior = d["bateria_tag"]
@@ -465,11 +532,12 @@ def tick_monitor(dt=1.0, hoje=None, agora=None):
     """
     hoje = (hoje or date.today()).isoformat()
     agora = agora or time.time()
-    logs, enviar_bypass_off = [], False
+    logs, enviar_bypass_off, dia_encerrado = [], False, None
     with estado_lock:
         d = dados_sistema
-        # Reset diário dos contadores
+        # Reset diário dos contadores (o dia que terminou vai para o banco antes)
         if d["data_contadores"] != hoje:
+            dia_encerrado = (d["data_contadores"], d["alertas_hoje"], d["tempo_seguro_s"])
             d["data_contadores"] = hoje
             d["alertas_hoje"] = 0
             d["tempo_seguro_s"] = 0
@@ -492,6 +560,11 @@ def tick_monitor(dt=1.0, hoje=None, agora=None):
         if d["status_conexao"] == "Conectado" and d["tag_conectada"] and d["estado_tv"] == "LIGADA":
             d["tempo_seguro_s"] += dt
 
+    if dia_encerrado and db:
+        try:
+            db.salvar_resumo(*dia_encerrado)
+        except Exception as e:
+            print(f"[persistência] erro ao fechar o dia: {e}")
     for msg in logs:
         adicionar_log(msg)
     if enviar_bypass_off:
@@ -500,11 +573,15 @@ def tick_monitor(dt=1.0, hoje=None, agora=None):
 
 def monitor_regras_negocio():
     ultimo = time.monotonic()
+    ultimo_save = ultimo
     while True:
         time.sleep(1)
         agora = time.monotonic()
         tick_monitor(dt=min(agora - ultimo, 5.0))   # limita saltos (ex.: PC suspenso)
         ultimo = agora
+        if agora - ultimo_save >= SALVAR_A_CADA_S:
+            salvar_estado()
+            ultimo_save = agora
 
 
 def iniciar_monitor():
@@ -634,15 +711,48 @@ def conectar_serial():
         return jsonify({"sucesso": False, "erro": str(e)})
 
 
+def verificar_pin(pin, agora=None):
+    """
+    Confere o PIN do Modo Pais. Retorna (ok, http_status, mensagem_de_erro).
+    Após MAX_TENTATIVAS_PIN erros seguidos, bloqueia por BLOQUEIO_PIN_S
+    (impede que alguém descubra o PIN tentando todos os números).
+    """
+    agora = agora or time.time()
+    with estado_lock:
+        restante = pin_estado["bloqueado_ate"] - agora
+        if restante > 0:
+            return False, 429, f"Muitas tentativas erradas. Aguarde {int(restante) + 1} s."
+        if hmac.compare_digest(str(pin or ""), PIN_MODO_PAIS):
+            pin_estado["erros"] = 0
+            return True, 200, None
+        pin_estado["erros"] += 1
+        bloqueou = pin_estado["erros"] >= MAX_TENTATIVAS_PIN
+        if bloqueou:
+            pin_estado["erros"] = 0
+            pin_estado["bloqueado_ate"] = agora + BLOQUEIO_PIN_S
+    if bloqueou:
+        adicionar_log(f"SEGURANÇA: {MAX_TENTATIVAS_PIN} PINs errados. Modo Pais bloqueado por {BLOQUEIO_PIN_S} s.")
+        return False, 429, f"PIN incorreto. Bloqueado por {BLOQUEIO_PIN_S} s."
+    adicionar_log("SEGURANÇA: tentativa de ativar o Modo Pais com PIN incorreto.")
+    return False, 403, "PIN incorreto."
+
+
 @app.route("/api/toggle_modo_pais", methods=["POST"])
 def toggle_modo_pais():
+    """Ativar exige PIN (a criança não pode desligar a proteção); desativar não."""
+    with estado_lock:
+        ativando = not dados_sistema["modo_pais"]
+    if ativando:
+        ok, codigo, erro = verificar_pin((request.get_json(silent=True) or {}).get("pin"))
+        if not ok:
+            return jsonify({"sucesso": False, "erro": erro, "modo_pais": False}), codigo
     with estado_lock:
         ativo = not dados_sistema["modo_pais"]
         dados_sistema["modo_pais"] = ativo
         dados_sistema["tempo_restante_modo_pais"] = DURACAO_MODO_PAIS_S if ativo else 0
     adicionar_log("Modo Pais ATIVADO por 1 hora." if ativo else "Modo Pais DESATIVADO manualmente.")
     enviar_comando("BYPASS:ON" if ativo else "BYPASS:OFF")
-    return jsonify({"modo_pais": ativo})
+    return jsonify({"sucesso": True, "modo_pais": ativo})
 
 
 @app.route("/api/toggle_buzzer", methods=["POST"])
@@ -652,6 +762,7 @@ def toggle_buzzer():
         dados_sistema["buzzer_ativo"] = ativo
     adicionar_log(f"Aviso prévio (buzzer) {'ATIVADO' if ativo else 'DESATIVADO'}.")
     enviar_comando("BUZZER:ON" if ativo else "BUZZER:OFF")
+    salvar_estado()
     return jsonify({"buzzer_ativo": ativo})
 
 
@@ -665,6 +776,7 @@ def toggle_noturno():
         red, green = dados_sistema["limite_vermelho"], dados_sistema["limite_verde"]
     adicionar_log(f"Perfil Noturno {'ATIVADO' if ativo else 'DESATIVADO'}: Vermelha < {red} cm, Verde > {green} cm.")
     enviar_cfg()
+    salvar_estado()
     return jsonify({"perfil_noturno": ativo, "limite_vermelho": red, "limite_verde": green})
 
 
@@ -685,7 +797,35 @@ def calibrar():
         red, green = dados_sistema["limite_vermelho"], dados_sistema["limite_verde"]
     adicionar_log(f"Calibração: Vermelha < {red} cm, Amarela {red}-{green} cm, Verde > {green} cm.")
     enviar_cfg()
+    salvar_estado()
     return jsonify({"sucesso": True, "limite_vermelho": red, "limite_verde": green})
+
+
+@app.route("/api/historico_distancia")
+def historico_distancia():
+    """Amostras dos últimos JANELA_GRAFICO_S segundos para o gráfico da aba Stats."""
+    agora = time.time()
+    with estado_lock:
+        pontos = [[round(agora - ts, 1), cm, ev] for ts, cm, ev in historico_dist
+                  if agora - ts <= JANELA_GRAFICO_S]
+        red, green = dados_sistema["limite_vermelho"], dados_sistema["limite_verde"]
+    return jsonify({"janela_s": JANELA_GRAFICO_S, "red": red, "green": green, "pontos": pontos})
+
+
+@app.route("/api/semana")
+def semana():
+    """Proteções e tempo seguro dos últimos 7 dias (hoje vem do estado ao vivo)."""
+    hoje = date.today()
+    inicio = (hoje - timedelta(days=6)).isoformat()
+    salvos = db.resumos_desde(inicio) if db else {}
+    with estado_lock:
+        salvos[dados_sistema["data_contadores"]] = (dados_sistema["alertas_hoje"], dados_sistema["tempo_seguro_s"])
+    dias = []
+    for i in range(6, -1, -1):
+        dia = (hoje - timedelta(days=i)).isoformat()
+        protecoes, tempo = salvos.get(dia, (0, 0))
+        dias.append({"data": dia, "protecoes": int(protecoes), "tempo_seguro_s": int(tempo)})
+    return jsonify({"dias": dias, "persistencia": db is not None})
 
 
 @app.route("/api/diagnostico", methods=["POST"])
@@ -751,15 +891,23 @@ def exportar_logs():
 # Inicialização
 # ======================================================================
 def main():
-    global MODO_SIMULACAO
+    global MODO_SIMULACAO, PIN_MODO_PAIS, db
     parser = argparse.ArgumentParser(description="Dashboard SafeZone TV")
     parser.add_argument("--simulate", action="store_true", help="habilita a porta virtual SIMULADOR (sem hardware)")
     parser.add_argument("--porta", help="conecta nesta porta ao iniciar (ex.: COM3 ou SIMULADOR)")
     parser.add_argument("--host", default="127.0.0.1", help="use 0.0.0.0 para acessar de outro aparelho na rede")
     parser.add_argument("--web-port", type=int, default=5000)
+    parser.add_argument("--pin", default=PIN_MODO_PAIS, help="PIN para ativar o Modo Pais (padrão 1234)")
+    parser.add_argument("--db", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "safezone.db"),
+                        help="arquivo SQLite do histórico (padrão: safezone.db ao lado do app.py)")
+    parser.add_argument("--sem-db", action="store_true", help="não salva nada em disco")
     args = parser.parse_args()
 
     MODO_SIMULACAO = args.simulate
+    PIN_MODO_PAIS = args.pin
+    if not args.sem_db:
+        db = Persistencia(args.db)
+        carregar_estado()
     iniciar_monitor()
     adicionar_log("Sistema inicializado" + (" em MODO SIMULAÇÃO." if MODO_SIMULACAO else "."))
     if args.porta:
@@ -769,8 +917,11 @@ def main():
             print(f"Não foi possível conectar em {args.porta}: {e}")
 
     print(f"Dashboard em http://{'localhost' if args.host in ('127.0.0.1', '0.0.0.0') else args.host}:{args.web_port}")
-    # debug/reloader desligados: o reloader criaria threads duplicadas
-    app.run(host=args.host, port=args.web_port, debug=False, use_reloader=False, threaded=True)
+    try:
+        # debug/reloader desligados: o reloader criaria threads duplicadas
+        app.run(host=args.host, port=args.web_port, debug=False, use_reloader=False, threaded=True)
+    finally:
+        salvar_estado()   # Ctrl+C: grava os contadores antes de sair
 
 
 if __name__ == "__main__":

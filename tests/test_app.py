@@ -8,6 +8,7 @@ Rodar (na raiz do projeto):
 
 import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -26,6 +27,9 @@ def resetar_estado():
         A.dados_sistema.clear()
         A.dados_sistema.update({k: (list(v) if isinstance(v, list) else v) for k, v in ESTADO_INICIAL.items()})
         A.dados_sistema["data_contadores"] = date.today().isoformat()
+        A.historico_dist.clear()
+        A.pin_estado.update({"erros": 0, "bloqueado_ate": 0.0})
+    A.db = None
 
 
 def esperar(cond, timeout=8.0):
@@ -203,7 +207,7 @@ class TestRotas(unittest.TestCase):
         self.assertTrue(esperar(lambda: A.simulador_atual.red_cm == 200))
 
         # Modo Pais: BYPASS impede o desligamento
-        self.c.post("/api/toggle_modo_pais")
+        self.c.post("/api/toggle_modo_pais", json={"pin": "1234"})
         self.assertTrue(esperar(lambda: A.simulador_atual.bypass))
 
         r = self.c.post("/api/conectar", json={})   # toggle -> desconecta
@@ -226,6 +230,77 @@ class TestRotas(unittest.TestCase):
         time.sleep(3)
         self.assertEqual(A.dados_sistema["status_conexao"], "Desconectado")
         self.assertFalse(A.conexao_ativa())
+
+
+class TestEtapa1(unittest.TestCase):
+    """PIN do Modo Pais, persistência em SQLite, gráfico e últimos 7 dias."""
+
+    def setUp(self):
+        resetar_estado()
+        self.c = A.app.test_client()
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        A.db = None
+        self.tmp.cleanup()
+
+    def test_pin_errado_e_certo(self):
+        r = self.c.post("/api/toggle_modo_pais", json={"pin": "0000"})
+        self.assertEqual(r.status_code, 403)
+        self.assertFalse(A.dados_sistema["modo_pais"])
+        r = self.c.post("/api/toggle_modo_pais", json={"pin": "1234"})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(A.dados_sistema["modo_pais"])
+        # Desativar não pede PIN
+        r = self.c.post("/api/toggle_modo_pais", json={})
+        self.assertFalse(r.json["modo_pais"])
+
+    def test_pin_bloqueia_apos_5_erros(self):
+        for _ in range(4):
+            self.assertEqual(self.c.post("/api/toggle_modo_pais", json={"pin": "9"}).status_code, 403)
+        self.assertEqual(self.c.post("/api/toggle_modo_pais", json={"pin": "9"}).status_code, 429)
+        # Bloqueado: nem o PIN certo passa
+        self.assertEqual(self.c.post("/api/toggle_modo_pais", json={"pin": "1234"}).status_code, 429)
+
+    def test_persistencia_sobrevive_reinicio(self):
+        caminho = os.path.join(self.tmp.name, "t.db")
+        A.db = A.Persistencia(caminho)
+        A.processar_linha("EVENTO:PERIGO|DIST:100|IR:0xFD020707")
+        A.dados_sistema["tempo_seguro_s"] = 125
+        self.c.post("/api/calibrar", json={"limite": 150})
+        A.salvar_estado()
+
+        resetar_estado()                       # "reinicia" o app
+        A.db = A.Persistencia(caminho)
+        A.carregar_estado()
+        d = A.dados_sistema
+        self.assertEqual(d["alertas_hoje"], 1)
+        self.assertEqual(d["tempo_seguro_s"], 125)
+        self.assertEqual((d["calibracao_cm"], d["limite_vermelho"], d["limite_verde"]), (150, 150, 210))
+        self.assertTrue(any("Zona Vermelha" in e["msg"] for e in d["historico_log"]))
+        self.assertFalse(d["modo_pais"])       # Modo Pais nunca é restaurado
+
+    def test_virada_do_dia_salva_dia_anterior(self):
+        A.db = A.Persistencia(os.path.join(self.tmp.name, "t.db"))
+        A.dados_sistema.update({"data_contadores": "2026-12-01", "alertas_hoje": 4, "tempo_seguro_s": 600})
+        A.tick_monitor(dt=1, hoje=date(2026, 12, 2))
+        self.assertEqual(A.db.resumo("2026-12-01"), (4, 600))
+
+    def test_semana_tem_7_dias(self):
+        A.db = A.Persistencia(os.path.join(self.tmp.name, "t.db"))
+        A.dados_sistema["alertas_hoje"] = 2
+        dias = self.c.get("/api/semana").json["dias"]
+        self.assertEqual(len(dias), 7)
+        self.assertEqual(dias[-1]["data"], date.today().isoformat())
+        self.assertEqual(dias[-1]["protecoes"], 2)
+
+    def test_historico_distancia_marca_eventos(self):
+        A.processar_linha("STATUS|DIST:200|TV:LIGADA")
+        A.processar_linha("EVENTO:PERIGO|DIST:100|IR:0xFD020707")
+        g = self.c.get("/api/historico_distancia").json
+        self.assertEqual([p[1] for p in g["pontos"]], [200, 100])
+        self.assertEqual(g["pontos"][1][2], "PERIGO")
+        self.assertEqual((g["red"], g["green"]), (120, 180))
 
 
 if __name__ == "__main__":
