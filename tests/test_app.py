@@ -1,0 +1,232 @@
+"""
+Testes do dashboard SafeZone TV.
+
+Rodar (na raiz do projeto):
+    python -m unittest -v          (biblioteca padrão)
+    python -m pytest -v            (se o pytest estiver instalado)
+"""
+
+import os
+import sys
+import threading
+import time
+import unittest
+from datetime import date
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import app as A  # noqa: E402
+
+ESTADO_INICIAL = {k: (list(v) if isinstance(v, list) else v) for k, v in A.dados_sistema.items()}
+
+
+def resetar_estado():
+    A.desconectar(registrar=False)
+    with A.estado_lock:
+        A.dados_sistema.clear()
+        A.dados_sistema.update({k: (list(v) if isinstance(v, list) else v) for k, v in ESTADO_INICIAL.items()})
+        A.dados_sistema["data_contadores"] = date.today().isoformat()
+
+
+def esperar(cond, timeout=8.0):
+    fim = time.time() + timeout
+    while time.time() < fim:
+        if cond():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+class TestParser(unittest.TestCase):
+    def test_status(self):
+        p = A.parse_linha("STATUS|DIST:149|TV:LIGADA")
+        self.assertEqual((p["tipo"], p["dist_cm"], p["tv"]), ("STATUS", 149, "LIGADA"))
+        self.assertIsNone(p["batt"])
+        self.assertIsNone(p["rssi"])
+
+    def test_perigo(self):
+        p = A.parse_linha("EVENTO:PERIGO|DIST:110|IR:0xFD020707")
+        self.assertEqual((p["tipo"], p["dist_cm"], p["ir"]), ("PERIGO", 110, "0xFD020707"))
+
+    def test_segura(self):
+        p = A.parse_linha("EVENTO:SEGURA|DIST:190|IR:RELIGAR")
+        self.assertEqual((p["tipo"], p["dist_cm"], p["ir"]), ("SEGURA", 190, "RELIGAR"))
+
+    def test_campos_opcionais(self):
+        p = A.parse_linha("STATUS|DIST:149|TV:LIGADA|BATT:85|RSSI:-62\r\n")
+        self.assertEqual((p["batt"], p["rssi"]), (85, -62))
+
+    def test_metros(self):
+        self.assertEqual(A.parse_linha("STATUS|DIST:1.5|TV:LIGADA")["dist_cm"], 150)
+        self.assertEqual(A.parse_linha("STATUS|DIST:19|TV:LIGADA")["dist_cm"], 1900)
+        self.assertEqual(A.parse_linha("STATUS|DIST:20|TV:LIGADA")["dist_cm"], 20)
+
+    def test_campo_corrompido(self):
+        p = A.parse_linha("STATUS|DIST:abc|TV:LIGADA|BATT:")
+        self.assertIsNone(p["dist_cm"])
+        self.assertEqual(p["tv"], "LIGADA")
+
+
+class TestRegras(unittest.TestCase):
+    def setUp(self):
+        resetar_estado()
+
+    def test_zonas(self):
+        self.assertEqual(A.calcular_zona(119, 120, 180), "VERMELHA")
+        self.assertEqual(A.calcular_zona(120, 120, 180), "AMARELA")
+        self.assertEqual(A.calcular_zona(180, 120, 180), "AMARELA")
+        self.assertEqual(A.calcular_zona(181, 120, 180), "VERDE")
+
+    def test_limites(self):
+        self.assertEqual(A.calcular_limites(120, False), (120, 180))
+        self.assertEqual(A.calcular_limites(120, True), (170, 230))
+
+    def test_histerese_conta_so_transicao(self):
+        A.processar_linha("EVENTO:PERIGO|DIST:110|IR:0xFD020707")
+        A.processar_linha("EVENTO:PERIGO|DIST:105|IR:0xFD020707")  # repetido
+        A.processar_linha("STATUS|DIST:150|TV:DESLIGADA")
+        d = A.dados_sistema
+        self.assertEqual(d["alertas_hoje"], 1)
+        self.assertEqual(d["estado_tv"], "DESLIGADA")
+        self.assertEqual(d["zona"], "AMARELA")
+        self.assertEqual(d["ultimo_codigo_ir"], "0xFD020707")
+        A.processar_linha("EVENTO:SEGURA|DIST:190|IR:RELIGAR")
+        self.assertEqual(d["estado_tv"], "LIGADA")
+        self.assertEqual(d["ultimo_codigo_ir"], "RELIGAR")
+        A.processar_linha("EVENTO:PERIGO|DIST:100|IR:0xFD020707")
+        self.assertEqual(d["alertas_hoje"], 2)
+
+    def test_bateria_loga_so_na_transicao(self):
+        for b in (50, 19, 18, 17):
+            A.processar_linha(f"STATUS|DIST:200|TV:LIGADA|BATT:{b}")
+        avisos = [e for e in A.dados_sistema["historico_log"] if "Bateria" in e["msg"]]
+        self.assertEqual(len(avisos), 1)
+
+    def test_heartbeat_timeout(self):
+        A.processar_linha("STATUS|DIST:200|TV:LIGADA", agora=1000.0)
+        self.assertTrue(A.dados_sistema["tag_conectada"])
+        A.tick_monitor(dt=1, agora=1005.0)
+        self.assertTrue(A.dados_sistema["tag_conectada"])
+        A.tick_monitor(dt=1, agora=1011.0)
+        self.assertFalse(A.dados_sistema["tag_conectada"])
+
+    def test_tempo_seguro_so_com_tv_ligada(self):
+        A.dados_sistema["status_conexao"] = "Conectado"
+        A.processar_linha("STATUS|DIST:200|TV:LIGADA")
+        for _ in range(3):
+            A.tick_monitor(dt=1)
+        A.processar_linha("EVENTO:PERIGO|DIST:100|IR:0xFD020707")
+        for _ in range(3):
+            A.tick_monitor(dt=1)
+        self.assertEqual(A.dados_sistema["tempo_seguro_s"], 3)
+
+    def test_reset_diario(self):
+        A.dados_sistema["alertas_hoje"] = 5
+        A.dados_sistema["tempo_seguro_s"] = 300
+        A.dados_sistema["data_contadores"] = "2026-12-01"
+        A.tick_monitor(dt=1, hoje=date(2026, 12, 2))
+        self.assertEqual(A.dados_sistema["alertas_hoje"], 0)
+        self.assertEqual(A.dados_sistema["tempo_seguro_s"], 0)
+
+    def test_modo_pais_decrementa_um_por_segundo(self):
+        A.dados_sistema["modo_pais"] = True
+        A.dados_sistema["tempo_restante_modo_pais"] = 3
+        A.tick_monitor(dt=1)
+        self.assertEqual(A.dados_sistema["tempo_restante_modo_pais"], 2)
+        A.tick_monitor(dt=1)
+        A.tick_monitor(dt=1)
+        self.assertFalse(A.dados_sistema["modo_pais"])
+
+
+class TestRotas(unittest.TestCase):
+    def setUp(self):
+        resetar_estado()
+        A.MODO_SIMULACAO = True
+        self.c = A.app.test_client()
+
+    def tearDown(self):
+        A.desconectar(registrar=False)
+
+    def test_calibracao_validacao(self):
+        for v in (79, 251, "abc", None, "120.5"):
+            r = self.c.post("/api/calibrar", json={"limite": v})
+            self.assertEqual(r.status_code, 400, v)
+        r = self.c.post("/api/calibrar", json={"limite": "200"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual((r.json["limite_vermelho"], r.json["limite_verde"]), (200, 260))
+
+    def test_noturno(self):
+        r = self.c.post("/api/toggle_noturno")
+        self.assertEqual((r.json["limite_vermelho"], r.json["limite_verde"]), (170, 230))
+
+    def test_csv(self):
+        A.adicionar_log("primeiro; com ponto-e-vírgula")
+        A.adicionar_log("segundo")
+        r = self.c.get("/api/exportar_logs")
+        texto = r.data.decode("utf-8")
+        self.assertTrue(texto.startswith("﻿Data;Hora;Evento\r\n"))
+        linhas = texto.strip().split("\r\n")
+        self.assertIn('"primeiro; com ponto-e-vírgula"', linhas[1])  # cronológico e escapado
+        self.assertIn("segundo", linhas[2])
+
+    def test_diagnostico_desconectado(self):
+        r = self.c.post("/api/diagnostico").json
+        self.assertEqual(r["resultado"], "FAIL")
+        self.assertEqual(r["checks"][0]["status"], "FAIL")
+
+    def test_fluxo_completo_simulador(self):
+        """Conecta no simulador, provoca PERIGO e SEGURA, desconecta sem sobrar threads."""
+        antes = threading.active_count()
+        r = self.c.post("/api/conectar", json={"porta": "SIMULADOR"})
+        self.assertTrue(r.json["sucesso"])
+        # CFG enviado após a sincronização
+        self.assertTrue(esperar(lambda: A.dados_sistema["ultimo_cfg_ok"] is True))
+        self.assertEqual(A.simulador_atual.red_cm, 120)
+
+        self.c.post("/api/sim", json={"distancia": 90})
+        self.assertTrue(esperar(lambda: A.dados_sistema["estado_tv"] == "DESLIGADA"))
+        self.c.post("/api/sim", json={"distancia": 150})
+        time.sleep(1.2)
+        self.assertEqual(A.dados_sistema["estado_tv"], "DESLIGADA")  # amarela mantém
+        self.c.post("/api/sim", json={"distancia": 220})
+        self.assertTrue(esperar(lambda: A.dados_sistema["estado_tv"] == "LIGADA"))
+        self.assertEqual(A.dados_sistema["alertas_hoje"], 1)
+        self.assertIsNotNone(A.dados_sistema["rssi_dbm"])
+        self.assertIsNotNone(A.dados_sistema["bateria_tag"])
+
+        diag = self.c.post("/api/diagnostico").json
+        self.assertEqual(diag["checks"][0]["status"], "PASS")
+        self.assertEqual(diag["checks"][1]["status"], "PASS")
+
+        # Calibração chega ao simulador e muda o comportamento
+        self.c.post("/api/calibrar", json={"limite": 200})
+        self.assertTrue(esperar(lambda: A.simulador_atual.red_cm == 200))
+
+        # Modo Pais: BYPASS impede o desligamento
+        self.c.post("/api/toggle_modo_pais")
+        self.assertTrue(esperar(lambda: A.simulador_atual.bypass))
+
+        r = self.c.post("/api/conectar", json={})   # toggle -> desconecta
+        self.assertEqual(r.json["status"], "Desconectado")
+        time.sleep(0.8)
+        self.assertLessEqual(threading.active_count(), antes)
+
+    def test_auto_recovery(self):
+        self.c.post("/api/conectar", json={"porta": "SIMULADOR"})
+        self.assertTrue(esperar(lambda: A.dados_sistema["tag_conectada"]))
+        self.c.post("/api/simular_falha")
+        self.assertTrue(esperar(lambda: A.dados_sistema["status_conexao"].startswith("Reconectando")))
+        self.assertTrue(esperar(lambda: A.dados_sistema["status_conexao"] == "Conectado", timeout=6))
+
+    def test_desconexao_interrompe_recovery(self):
+        self.c.post("/api/conectar", json={"porta": "SIMULADOR"})
+        self.c.post("/api/simular_falha")
+        self.assertTrue(esperar(lambda: A.dados_sistema["status_conexao"].startswith("Reconectando")))
+        self.c.post("/api/conectar", json={})       # usuário desconecta durante o recovery
+        time.sleep(3)
+        self.assertEqual(A.dados_sistema["status_conexao"], "Desconectado")
+        self.assertFalse(A.conexao_ativa())
+
+
+if __name__ == "__main__":
+    unittest.main()
