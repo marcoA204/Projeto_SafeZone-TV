@@ -29,6 +29,8 @@ def resetar_estado():
         A.dados_sistema["data_contadores"] = date.today().isoformat()
         A.historico_dist.clear()
         A.pin_estado.update({"erros": 0, "bloqueado_ate": 0.0})
+        A.confirmacoes["enviado"].clear()
+        A.confirmacoes["ack"].clear()
     A.db = None
 
 
@@ -105,6 +107,14 @@ class TestRegras(unittest.TestCase):
             A.processar_linha(f"STATUS|DIST:200|TV:LIGADA|BATT:{b}")
         avisos = [e for e in A.dados_sistema["historico_log"] if "Bateria" in e["msg"]]
         self.assertEqual(len(avisos), 1)
+
+    def test_heartbeat_so_com_dist(self):
+        """ACK ou linha sem DIST prova que a central vive, não que a tag é vista."""
+        A.processar_linha("ACK:CFG")
+        self.assertFalse(A.dados_sistema["tag_conectada"])
+        self.assertIsNotNone(A.dados_sistema["ultima_linha_ts"])
+        A.processar_linha("STATUS|DIST:200|TV:LIGADA")
+        self.assertTrue(A.dados_sistema["tag_conectada"])
 
     def test_heartbeat_timeout(self):
         A.processar_linha("STATUS|DIST:200|TV:LIGADA", agora=1000.0)
@@ -301,6 +311,53 @@ class TestEtapa1(unittest.TestCase):
         self.assertEqual([p[1] for p in g["pontos"]], [200, 100])
         self.assertEqual(g["pontos"][1][2], "PERIGO")
         self.assertEqual((g["red"], g["green"]), (120, 180))
+
+
+class TestEtapa2(unittest.TestCase):
+    """Confirmação (ACK) dos comandos e filtro/tempo mínimo do simulador."""
+
+    def setUp(self):
+        resetar_estado()
+        A.MODO_SIMULACAO = True
+        self.c = A.app.test_client()
+
+    def tearDown(self):
+        A.desconectar(registrar=False)
+
+    def test_parser_ack(self):
+        self.assertEqual(A.parse_linha("ACK:CFG")["ack"], "CFG")
+        self.assertIsNone(A.parse_linha("STATUS|DIST:150|TV:LIGADA")["ack"])
+
+    def test_status_confirmacao(self):
+        A.confirmacoes["enviado"]["CFG"] = 100.0
+        self.assertEqual(A.status_confirmacao("CFG", agora=101.0), "pendente")
+        self.assertEqual(A.status_confirmacao("CFG", agora=110.0), "sem_confirmacao")
+        A.processar_linha("ACK:CFG", agora=101.5)
+        self.assertEqual(A.status_confirmacao("CFG", agora=110.0), "confirmado")
+        self.assertIsNone(A.status_confirmacao("BUZZER"))
+
+    def test_simulador_confirma_comandos(self):
+        self.c.post("/api/conectar", json={"porta": "SIMULADOR"})
+        self.assertTrue(esperar(lambda: A.status_confirmacao("CFG") == "confirmado"))
+        self.assertTrue(esperar(lambda: A.status_confirmacao("BUZZER") == "confirmado"))
+        diag = self.c.post("/api/diagnostico").json
+        self.assertIn("ACK:CFG", diag["checks"][5]["detalhe"])
+
+    def test_tempo_minimo_na_vermelha(self):
+        from simulador import SerialSimulada
+        sim = SerialSimulada()
+        sim.close()                      # usa só a lógica, sem a thread
+        sim.red_cm, sim.green_cm = 120, 180
+        self.assertIsNone(sim._aplicar_histerese(100, agora=10.0))   # entrou agora
+        self.assertIsNone(sim._aplicar_histerese(100, agora=10.5))   # ainda não confirmou
+        self.assertIsNone(sim._aplicar_histerese(150, agora=10.8))   # pico isolado: zera
+        self.assertIsNone(sim._aplicar_histerese(100, agora=11.0))
+        self.assertIn("PERIGO", sim._aplicar_histerese(100, agora=12.0))
+
+    def test_modelo_rssi_ida_e_volta(self):
+        from simulador import distancia_para_rssi, rssi_para_distancia_cm
+        for cm in (50, 120, 180, 300):
+            self.assertAlmostEqual(rssi_para_distancia_cm(distancia_para_rssi(cm)), cm, places=3)
 
 
 if __name__ == "__main__":

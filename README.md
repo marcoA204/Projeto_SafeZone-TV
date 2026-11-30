@@ -10,7 +10,11 @@ Tag BLE ──► Central (Uno/ESP32) ──serial 9600──► app.py (Flask) 
                      └──── comandos CFG/BUZZER/BYPASS ┘
 ```
 
-Diagrama completo em [docs/fluxo_dados.md](docs/fluxo_dados.md).
+Documentação em [docs/](docs/):
+- [fluxo_dados.md](docs/fluxo_dados.md): diagramas do fluxo de dados e dos estados;
+- [limitacoes.md](docs/limitacoes.md): limitações conhecidas e respostas para a banca;
+- [firmware_referencia.md](docs/firmware_referencia.md): lógica da central em C++ (filtro de RSSI, histerese, comandos);
+- [trabalhos_futuros.md](docs/trabalhos_futuros.md): Wi-Fi e múltiplas tags.
 
 ## Estrutura
 
@@ -18,6 +22,7 @@ Diagrama completo em [docs/fluxo_dados.md](docs/fluxo_dados.md).
 |---|---|
 | `app.py` | Servidor Flask: leitura serial, regras (heartbeat, histerese, Modo Pais), API |
 | `simulador.py` | Central simulada (plano B sem hardware); também é a referência da lógica do firmware |
+| `persistencia.py` | Histórico em SQLite (`safezone.db`) |
 | `templates/index.html` | Layout do app (phone-frame, 4 abas) |
 | `static/main.js` | Atualiza a tela a cada 500 ms a partir de `/api/status` |
 | `static/style.css` | Estilos |
@@ -53,7 +58,7 @@ Opções da linha de comando:
 | Opção | Efeito |
 |---|---|
 | `--simulate` | adiciona a porta virtual SIMULADOR |
-| `--porta COM3` | conecta nessa porta ao iniciar (aceita `SIMULADOR`) |
+| `--porta COM3` | conecta nessa porta ao iniciar (aceita `SIMULADOR` e, experimental, `socket://IP:PORTA` para central via Wi-Fi) |
 | `--host 0.0.0.0` | permite abrir o dashboard pelo celular na mesma rede (padrão: só este PC) |
 | `--web-port 5000` | porta HTTP |
 | `--pin 4321` | PIN exigido para **ativar** o Modo Pais (padrão `1234`; 5 erros seguidos bloqueiam por 60 s) |
@@ -73,7 +78,8 @@ EVENTO:SEGURA|DIST:190|IR:RELIGAR         central religou a TV
 ```
 - Campos opcionais em qualquer linha: `BATT:85` (bateria da tag, %) e `RSSI:-62` (sinal BLE, dBm).
 - `DIST` em cm. Se o valor for `< 20`, ele é tratado como metros (`DIST:1.5` = 150 cm).
-- Qualquer linha recebida conta como *heartbeat*. Após 10 s sem linhas, aparece o alerta "Tag sem sinal".
+- **Heartbeat da tag** = linha com `DIST`. Após 10 s sem `DIST`, aparece o alerta "Tag sem sinal". Linhas sem `DIST` só provam que a *central* está viva. Por isso o firmware **não deve enviar `DIST` quando a tag não for detectada**.
+- O firmware deve enviar `DIST` de no mínimo 20 (abaixo disso, o valor é lido como metros).
 
 ## Protocolo de comandos: app → central
 
@@ -85,7 +91,9 @@ Cada comando é uma linha ASCII terminada em `\n`. O app reenvia os três ao con
 | `BUZZER:ON` / `BUZZER:OFF` | toggle "Aviso Prévio" | liga ou desliga os 3 bipes antes de desligar |
 | `BYPASS:ON` / `BYPASS:OFF` | Modo Pais (expira em 1 h) | com `ON`, não desliga a TV |
 
-> O firmware atual do Uno ainda não trata esses comandos. Ele apenas os ignora, sem efeito colateral. A implementação de referência está em `SerialSimulada._processar_comando` e `_aplicar_histerese` ([simulador.py](simulador.py)).
+**Confirmação (opcional), central → app:** depois de aplicar um comando, a central responde `ACK:CFG`, `ACK:BUZZER` ou `ACK:BYPASS`. O dashboard mostra "✔ Confirmado pela central" e o Pre-Flight só dá PASS em Configuração com o ACK. Sem ACK, nada quebra: aparece "sem confirmação".
+
+> O firmware atual do Uno ainda não trata esses comandos (ignora sem efeito colateral) nem envia ACK. A referência está no [simulador.py](simulador.py) (testado) e em C++ em [docs/firmware_referencia.md](docs/firmware_referencia.md).
 
 ## Zonas (histerese)
 
@@ -110,7 +118,7 @@ Cada comando é uma linha ASCII terminada em `\n`. O app reenvia os três ao con
 | Stats | Gráfico "últimos 2 min" | amostras de `DIST`; faixas = zonas em vigor; marcadores = `EVENTO:PERIGO` / `EVENTO:SEGURA` |
 | Stats | Últimos 7 dias | tabela `resumo_diario` do `safezone.db` (hoje vem do estado ao vivo) |
 | Tags | RSSI | campo `RSSI` (dBm): ≥ -60 Excelente, ≥ -75 Bom, ≥ -85 Fraco |
-| Ajustes | Pre-Flight Check | testa serial aberta, heartbeat < 10 s, DIST recente, bateria, RSSI e CFG enviado |
+| Ajustes | Pre-Flight Check | testa serial aberta, central respondendo (< 10 s), tag vista (`DIST` < 10 s), bateria, RSSI e CFG confirmado (ACK) |
 
 ## Roteiro da demo
 

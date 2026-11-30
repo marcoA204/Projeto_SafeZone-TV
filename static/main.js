@@ -112,7 +112,7 @@ function montarAlertas(data) {
         alertas.push(['danger', '❌ Falha na conexão: o auto-recovery desistiu. Reconecte manualmente.']);
     }
     if (conectado && !data.tag_conectada) {
-        const ha = data.ultima_linha_ha_s !== null ? ` (última leitura há ${Math.round(data.ultima_linha_ha_s)} s)` : '';
+        const ha = data.ultima_dist_ha_s !== null ? ` (última leitura há ${Math.round(data.ultima_dist_ha_s)} s)` : '';
         alertas.push(['danger', `📡 Tag sem sinal${ha}. A proteção está cega!`]);
     }
     if (data.bateria_tag !== null && data.bateria_tag < data.bateria_baixa) {
@@ -255,7 +255,7 @@ async function atualizarDashboard() {
         document.getElementById('rssi-tag1').innerText =
             data.rssi_dbm === null ? 'N/D (central não envia RSSI)' : `${data.rssi_dbm} dBm (${classificarRSSI(data.rssi_dbm)})`;
         document.getElementById('ultima-leitura-tag1').innerText =
-            data.ultima_linha_ha_s === null ? '--' : `há ${data.ultima_linha_ha_s.toFixed(1)} s`;
+            data.ultima_dist_ha_s === null ? '--' : `há ${data.ultima_dist_ha_s.toFixed(1)} s`;
         setToggle('toggle-buzzer', data.buzzer_ativo);
 
         // 6. Aba Ajustes (zonas em vigor)
@@ -270,6 +270,17 @@ async function atualizarDashboard() {
         document.getElementById('zona-amarela').innerText = `${metros(limites.red)}–${metros(limites.green)}`;
         document.getElementById('zona-green').innerText = metros(limites.green);
         document.getElementById('painel-sim').style.display = data.modo_simulacao ? 'block' : 'none';
+
+        // Confirmação do CFG pela central (ACK opcional; o Uno atual não responde)
+        const textosConf = {
+            confirmado: ['ok', '✔ Confirmado pela central (ACK:CFG)'],
+            pendente: ['pendente', '⏳ Aguardando confirmação da central...'],
+            sem_confirmacao: ['aviso', '⚠ Enviado, mas a central não confirmou (firmware sem ACK?)'],
+        };
+        const [classe, texto] = textosConf[data.confirmacao.CFG] || ['', 'Será enviado à central ao conectar'];
+        const conf = document.getElementById('cfg-confirmacao');
+        conf.className = 'confirmacao ' + classe;
+        conf.textContent = texto;
 
     } catch (e) {
         console.error("Erro ao atualizar dashboard:", e);

@@ -651,3 +651,21 @@ select {
     font-size: 10px;
     color: #64748b;
 }
+
+/* ---------- Confirmação do CFG (ACK) ---------- */
+.confirmacao {
+    font-size: 10px;
+    color: #64748b;
+}
+
+.confirmacao.ok {
+    color: #22c55e;
+}
+
+.confirmacao.pendente {
+    color: #94a3b8;
+}
+
+.confirmacao.aviso {
+    color: #eab308;
+}

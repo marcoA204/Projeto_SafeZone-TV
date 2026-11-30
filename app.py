@@ -32,6 +32,12 @@ PROTOCOLO DE COMANDOS  app -> central   (a implementar no firmware ESP32)
   ficar sincronizada com o dashboard. Um firmware que não conhece os
   comandos deve simplesmente ignorar a linha.
 
+  CONFIRMAÇÃO (opcional, central -> app):
+    ACK:CFG | ACK:BUZZER | ACK:BYPASS
+  Enviada pela central DEPOIS de aplicar o comando. Se o firmware não
+  responder (ex.: Uno atual), nada quebra: o dashboard só mostra
+  "sem confirmação" em vez de "confirmado pela central".
+
 ------------------------------------------------------------------------
 HISTERESE (padrão)
 ------------------------------------------------------------------------
@@ -95,6 +101,7 @@ DURACAO_MODO_PAIS_S = 3600      # 1 hora
 MAX_LOG = 200
 PORTA_SIMULADA = "SIMULADOR"
 ESPERA_RESET_UNO_S = 2.0        # abrir a porta reseta o Uno (DTR)
+ESPERA_ACK_S = 3.0              # prazo para a central responder ACK:<TIPO>
 JANELA_GRAFICO_S = 120          # gráfico de distância mostra os últimos 2 min
 SALVAR_A_CADA_S = 5             # contadores vão para o banco a cada 5 s
 MAX_TENTATIVAS_PIN = 5          # erros seguidos antes de bloquear o PIN
@@ -149,6 +156,10 @@ _monitor_iniciado = False
 # Amostras para o gráfico de distância: (epoch, cm, evento|None).
 # 0,5 s por linha -> 240 amostras cobrem a janela de 2 min. Protegido por estado_lock.
 historico_dist = deque(maxlen=int(JANELA_GRAFICO_S / 0.5))
+
+# Confirmação dos comandos: instante do último envio e do último ACK por tipo
+# (CFG, BUZZER, BYPASS). Protegido por estado_lock.
+confirmacoes = {"enviado": {}, "ack": {}}
 
 # Proteção do PIN contra tentativa e erro (protegido por estado_lock)
 pin_estado = {"erros": 0, "bloqueado_ate": 0.0}
@@ -265,7 +276,7 @@ def parse_linha(linha):
 
     Campos ausentes ou inválidos ficam None. A ordem dos campos não importa.
     """
-    r = {"tipo": None, "dist_cm": None, "tv": None, "ir": None, "batt": None, "rssi": None}
+    r = {"tipo": None, "dist_cm": None, "tv": None, "ir": None, "batt": None, "rssi": None, "ack": None}
     for parte in linha.strip().split("|"):
         parte = parte.strip()
         if parte.upper() == "STATUS":
@@ -290,6 +301,8 @@ def parse_linha(linha):
                 r["batt"] = max(0, min(100, int(float(valor))))
             elif chave == "RSSI":
                 r["rssi"] = int(float(valor))
+            elif chave == "ACK":
+                r["ack"] = valor.upper()             # CFG | BUZZER | BYPASS
         except ValueError:
             pass  # campo corrompido: ignora só ele
     return r
@@ -303,13 +316,16 @@ def processar_linha(linha, agora=None):
     with estado_lock:
         d = dados_sistema
 
-        # Regra 1 - Heartbeat: qualquer linha prova que a tag/central está viva
+        # Qualquer linha prova que a CENTRAL está viva...
         d["ultima_linha_ts"] = agora
-        if not d["tag_conectada"]:
-            d["tag_conectada"] = True
-            logs.append("Sinal da tag recebido (heartbeat ativo).")
 
+        # ...mas só uma leitura de distância prova que a TAG está sendo vista.
+        # Regra 1 - Heartbeat da tag: baseado na última linha com DIST.
+        # (Firmware ESP32: não envie DIST quando a tag não for detectada.)
         if p["dist_cm"] is not None:
+            if not d["tag_conectada"]:
+                d["tag_conectada"] = True
+                logs.append("Sinal da tag recebido (heartbeat ativo).")
             d["distancia_cm"] = p["dist_cm"]
             d["ultima_dist_ts"] = agora
             d["zona"] = calcular_zona(p["dist_cm"], d["limite_vermelho"], d["limite_verde"])
@@ -326,6 +342,11 @@ def processar_linha(linha, agora=None):
 
         if p["rssi"] is not None:
             d["rssi_dbm"] = p["rssi"]
+
+        # Confirmação opcional de comando (ACK:CFG etc.)
+        if p["ack"] in ("CFG", "BUZZER", "BYPASS"):
+            confirmacoes["ack"][p["ack"]] = agora
+            logs.append(f"Central confirmou o comando {p['ack']}.")
 
         # Regra 2 - Eventos de histerese (a decisão é da central; o app registra)
         if p["tipo"] == "PERIGO":
@@ -363,6 +384,11 @@ def abrir_porta(porta):
     if porta == PORTA_SIMULADA and MODO_SIMULACAO:
         simulador_atual = SerialSimulada(porta, BAUD, timeout=1)
         return simulador_atual
+    if "://" in porta:
+        # EXPERIMENTAL: central via Wi-Fi. Ex.: --porta socket://192.168.0.50:3333
+        # O ESP32 abre um servidor TCP e envia as MESMAS linhas do contrato;
+        # o pyserial trata a URL como se fosse uma porta serial.
+        return serial.serial_for_url(porta, timeout=1)
     return serial.Serial(porta, BAUD, timeout=1)
 
 
@@ -377,7 +403,11 @@ def enviar_comando(cmd):
     if not conectado:
         adicionar_log(f"Comando {cmd} salvo; será enviado ao conectar.")
         return False
+    tipo = cmd.split(":", 1)[0]
     try:
+        with estado_lock:
+            # Registrado ANTES de escrever: o ACK pode chegar antes do write() retornar
+            confirmacoes["enviado"][tipo] = time.time()
         with serial_lock:
             if serial_inst is None or not serial_inst.is_open:
                 raise OSError("porta fechada")
@@ -387,6 +417,27 @@ def enviar_comando(cmd):
     except Exception as e:
         adicionar_log(f"Falha ao enviar {cmd}: {e}")
         return False
+
+
+def status_confirmacao(tipo, agora=None):
+    """
+    Situação do último comando `tipo` enviado:
+      None              nunca enviado nesta conexão
+      "pendente"        enviado há menos de ESPERA_ACK_S, aguardando ACK
+      "confirmado"      a central respondeu ACK:<tipo> depois do envio
+      "sem_confirmacao" prazo esgotado sem ACK (firmware sem suporte ou falha)
+    """
+    agora = agora or time.time()
+    with estado_lock:
+        enviado = confirmacoes["enviado"].get(tipo)
+        ack = confirmacoes["ack"].get(tipo)
+    if enviado is None:
+        return None
+    if ack is not None and ack >= enviado:
+        return "confirmado"
+    if agora - enviado < ESPERA_ACK_S:
+        return "pendente"
+    return "sem_confirmacao"
 
 
 def comando_cfg():
@@ -480,6 +531,8 @@ def conectar(porta):
     with serial_lock:
         serial_inst = s
     with estado_lock:
+        confirmacoes["enviado"].clear()   # nova conexão: confirmações antigas não valem
+        confirmacoes["ack"].clear()
         dados_sistema["status_conexao"] = "Conectado"
         dados_sistema["porta_atual"] = porta
         dados_sistema["tentativa_reconexao"] = 0
@@ -544,7 +597,7 @@ def tick_monitor(dt=1.0, hoje=None, agora=None):
             logs.append("Novo dia: contadores de proteções e tempo seguro zerados.")
 
         # Regra 1 - Heartbeat da tag (10 s sem linhas = sem sinal)
-        if d["tag_conectada"] and d["ultima_linha_ts"] and agora - d["ultima_linha_ts"] > HEARTBEAT_TIMEOUT_S:
+        if d["tag_conectada"] and d["ultima_dist_ts"] and agora - d["ultima_dist_ts"] > HEARTBEAT_TIMEOUT_S:
             d["tag_conectada"] = False
             logs.append(f"ALERTA: Tag sem sinal há mais de {HEARTBEAT_TIMEOUT_S} s.")
 
@@ -616,21 +669,21 @@ def executar_diagnostico(agora=None):
     else:
         add("Conexão serial", "FAIL", f"{d['status_conexao']}: conecte uma porta")
 
-    # 2. Heartbeat
+    # 2. Central respondendo (qualquer linha)
     if d["ultima_linha_ts"] is None:
-        add("Heartbeat da tag", "FAIL", "Nenhuma linha recebida da central")
+        add("Comunicação com a central", "FAIL", "Nenhuma linha recebida da central")
     else:
         idade = agora - d["ultima_linha_ts"]
         st = "PASS" if idade <= HEARTBEAT_TIMEOUT_S else "FAIL"
-        add("Heartbeat da tag", st, f"Última linha há {idade:.1f} s (limite {HEARTBEAT_TIMEOUT_S} s)")
+        add("Comunicação com a central", st, f"Última linha há {idade:.1f} s (limite {HEARTBEAT_TIMEOUT_S} s)")
 
-    # 3. Distância
+    # 3. Heartbeat da tag = leitura de distância recente
     if d["ultima_dist_ts"] is None:
-        add("Leitura de distância", "FAIL", "Nenhum campo DIST recebido")
+        add("Heartbeat da tag (DIST)", "FAIL", "Nenhum campo DIST recebido")
     else:
         idade = agora - d["ultima_dist_ts"]
         st = "PASS" if idade <= HEARTBEAT_TIMEOUT_S else "FAIL"
-        add("Leitura de distância", st, f"{d['distancia_cm']} cm, zona {d['zona']}, há {idade:.1f} s")
+        add("Heartbeat da tag (DIST)", st, f"{d['distancia_cm']} cm, zona {d['zona']}, há {idade:.1f} s")
 
     # 4. Bateria
     if d["bateria_tag"] is None:
@@ -648,10 +701,15 @@ def executar_diagnostico(agora=None):
 
     # 6. Configuração enviada à central
     limites = f"Vermelha < {d['limite_vermelho']} cm, Verde > {d['limite_verde']} cm"
-    if d["ultimo_cfg_ok"]:
-        add("Configuração da central", "PASS", f"{limites} (CFG enviado)")
-    else:
+    conf = status_confirmacao("CFG", agora)
+    if not d["ultimo_cfg_ok"]:
         add("Configuração da central", "WARN", f"{limites} (CFG ainda não enviado)")
+    elif conf == "confirmado":
+        add("Configuração da central", "PASS", f"{limites} (confirmado pela central: ACK:CFG)")
+    elif conf == "pendente":
+        add("Configuração da central", "WARN", f"{limites} (CFG enviado, aguardando ACK)")
+    else:
+        add("Configuração da central", "WARN", f"{limites} (CFG enviado, mas a central não confirmou; firmware sem ACK?)")
 
     if any(c["status"] == "FAIL" for c in checks):
         resultado = "FAIL"
@@ -680,7 +738,9 @@ def status():
     d["tempo_seguro_s"] = int(d["tempo_seguro_s"])
     d["tempo_restante_modo_pais"] = int(math.ceil(d["tempo_restante_modo_pais"]))
     d["ultima_linha_ha_s"] = round(agora - d["ultima_linha_ts"], 1) if d["ultima_linha_ts"] else None
+    d["ultima_dist_ha_s"] = round(agora - d["ultima_dist_ts"], 1) if d["ultima_dist_ts"] else None
     d["modo_simulacao"] = MODO_SIMULACAO
+    d["confirmacao"] = {t: status_confirmacao(t, agora) for t in ("CFG", "BUZZER", "BYPASS")}
     d["bateria_baixa"] = BATERIA_BAIXA
     return jsonify(d)
 

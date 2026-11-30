@@ -7,14 +7,15 @@ flowchart LR
     TAG["Tag BLE<br/>(com a criança)"] -- "anúncio BLE<br/>(RSSI)" --> CENTRAL
     POT["Potenciômetro<br/>(protótipo Uno)"] -.-> CENTRAL
     CENTRAL["Central<br/>Uno / ESP32<br/>histerese + emissor IR"] -- "IR 0xFD020707" --> TV["TV"]
-    CENTRAL -- "Serial 9600<br/>STATUS / EVENTO" --> LEITOR
+    CENTRAL -- "Serial 9600 (ou socket://)<br/>STATUS / EVENTO / ACK" --> LEITOR
 
     subgraph APP["app.py (Flask)"]
         LEITOR["Thread leitora<br/>escutar_serial()"] --> PARSER["parse_linha()"]
         PARSER --> PROC["processar_linha()"]
         PROC --> ESTADO[("dados_sistema<br/>+ estado_lock")]
         MONITOR["Thread monitor<br/>tick_monitor() 1 s"] --> ESTADO
-        ESTADO --> API["/api/status"]
+        ESTADO --> API["/api/status<br/>/api/historico_distancia<br/>/api/semana"]
+        ESTADO <--> DB[("safezone.db<br/>SQLite")]
         ROTAS["/api/calibrar<br/>/api/toggle_*"] --> CMD["enviar_comando()<br/>+ serial_lock"]
     end
 

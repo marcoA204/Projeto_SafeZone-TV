@@ -15,8 +15,19 @@ dashboard percorre exatamente o mesmo caminho de código do hardware real.
 
 Ela também OBEDECE aos comandos que o app envia (ver protocolo em app.py):
     CFG:RED=<cm>;GREEN=<cm>   BUZZER:ON|OFF   BYPASS:ON|OFF
-Por isso a lógica de `_aplicar_histerese` serve de implementação de
-referência para o firmware do ESP32.
+e responde com a confirmação opcional ACK:CFG / ACK:BUZZER / ACK:BYPASS.
+
+IMPLEMENTAÇÃO DE REFERÊNCIA PARA O FIRMWARE DO ESP32
+A central simulada faz o que o ESP32 deve fazer com o RSSI real:
+  1. mede o RSSI da tag (aqui: gerado pelo modelo log-distância + ruído);
+  2. FILTRA com média móvel das últimas JANELA_FILTRO leituras
+     (o RSSI cru oscila vários dBm mesmo com a tag parada);
+  3. converte RSSI -> distância (rssi_para_distancia_cm);
+  4. aplica a histerese com TEMPO DE CONFIRMAÇÃO: só desliga a TV se a
+     distância ficar abaixo de RED por TEMPO_CONFIRMACAO_S seguidos
+     (evita desligar por um pico isolado de ruído).
+Ver `_medir_distancia` e `_aplicar_histerese`; docs/firmware_referencia.md
+traz o mesmo algoritmo em C++ para Arduino/ESP32.
 
 Uso standalone (sem o dashboard):
     python simulador.py                 # imprime as linhas no terminal
@@ -27,9 +38,28 @@ import math
 import random
 import threading
 import time
+from collections import deque
 
 # Código IR "Power" enviado pela central para desligar/ligar a TV.
 IR_POWER = "0xFD020707"
+
+# Modelo de propagação BLE (log-distância): RSSI = RSSI_1M - 10*N*log10(d)
+RSSI_1M = -59          # RSSI medido com a tag a 1 m (calibrar com a tag real!)
+FATOR_AMBIENTE = 2.0   # N: 2 = espaço livre; 2.5-4 = sala com móveis/pessoas
+RUIDO_RSSI_DB = 1.5    # amplitude do ruído simulado (+-dBm); o real costuma ser maior
+JANELA_FILTRO = 5      # média móvel das últimas 5 leituras (2,5 s a 2 Hz)
+TEMPO_CONFIRMACAO_S = 1.0  # tempo mínimo na Zona Vermelha antes de desligar
+
+
+def distancia_para_rssi(dist_cm):
+    d_m = max(dist_cm / 100.0, 0.1)
+    return RSSI_1M - 10 * FATOR_AMBIENTE * math.log10(d_m)
+
+
+def rssi_para_distancia_cm(rssi):
+    """Inverso do modelo: estima a distância a partir do RSSI (em dBm)."""
+    return 100.0 * 10 ** ((RSSI_1M - rssi) / (10 * FATOR_AMBIENTE))
+
 
 # Perfil do modo automático: (distância alvo em cm, segundos para chegar lá).
 # Ciclo de ~60 s: criança se aproxima, entra na Vermelha, recua para a
@@ -67,6 +97,8 @@ class SerialSimulada:
         self.buzzer = True
         self.bypass = False
         self.tv_ligada = True
+        self._janela_rssi = deque(maxlen=JANELA_FILTRO)  # filtro de média móvel
+        self._vermelha_desde = None   # início da permanência na Zona Vermelha
 
         self._buffer = []             # linhas prontas para leitura
         self._cond = threading.Condition()
@@ -129,19 +161,24 @@ class SerialSimulada:
     # Lógica interna (referência para o firmware)
     # ------------------------------------------------------------------
     def _processar_comando(self, cmd):
-        """Interpreta o protocolo app -> central."""
+        """Interpreta o protocolo app -> central e confirma com ACK:<TIPO>."""
         try:
             if cmd.startswith("CFG:"):
                 # CFG:RED=120;GREEN=180
                 pares = dict(p.split("=") for p in cmd[4:].split(";"))
-                self.red_cm = int(pares["RED"])
-                self.green_cm = int(pares["GREEN"])
-            elif cmd.startswith("BUZZER:"):
+                red, green = int(pares["RED"]), int(pares["GREEN"])
+                if not 0 < red < green:
+                    return            # valores incoerentes: não aplica nem confirma
+                self.red_cm, self.green_cm = red, green
+                self._publicar("ACK:CFG")
+            elif cmd in ("BUZZER:ON", "BUZZER:OFF"):
                 self.buzzer = cmd.endswith("ON")
-            elif cmd.startswith("BYPASS:"):
+                self._publicar("ACK:BUZZER")
+            elif cmd in ("BYPASS:ON", "BYPASS:OFF"):
                 self.bypass = cmd.endswith("ON")
+                self._publicar("ACK:BYPASS")
         except (ValueError, KeyError):
-            pass  # firmware ignora comando malformado
+            pass  # firmware ignora comando malformado (sem ACK)
 
     def _distancia_auto(self):
         """Interpola a distância conforme o ROTEIRO_AUTO (cíclico)."""
@@ -155,16 +192,31 @@ class SerialSimulada:
             anterior = alvo
         return anterior
 
-    def _rssi(self):
-        """RSSI pelo modelo log-distância (-59 dBm a 1 m) + ruído."""
-        d_m = max(self.distancia_cm / 100.0, 0.1)
-        return int(round(-59 - 20 * math.log10(d_m) + random.uniform(-3, 3)))
+    def _medir_distancia(self):
+        """
+        Passos 1-3 do firmware: lê o RSSI (cru, com ruído), filtra por média
+        móvel e converte em distância. Retorna (distancia_cm, rssi_filtrado).
+        """
+        bruto = distancia_para_rssi(self.distancia_cm) + random.uniform(-RUIDO_RSSI_DB, RUIDO_RSSI_DB)
+        self._janela_rssi.append(bruto)
+        rssi = sum(self._janela_rssi) / len(self._janela_rssi)
+        return rssi_para_distancia_cm(rssi), rssi
 
-    def _aplicar_histerese(self, dist):
-        """Mesma regra da central: <RED desliga, >GREEN religa, meio mantém."""
-        if dist < self.red_cm and self.tv_ligada and not self.bypass:
-            self.tv_ligada = False
-            return f"EVENTO:PERIGO|DIST:{int(dist)}|IR:{IR_POWER}"
+    def _aplicar_histerese(self, dist, agora=None):
+        """
+        Passo 4: <RED (por TEMPO_CONFIRMACAO_S seguidos) desliga,
+        >GREEN religa, entre os dois mantém o estado.
+        """
+        agora = agora if agora is not None else time.time()
+        if dist < self.red_cm:
+            if self._vermelha_desde is None:
+                self._vermelha_desde = agora   # (firmware: começa a bipar aqui se BUZZER:ON)
+            confirmado = agora - self._vermelha_desde >= TEMPO_CONFIRMACAO_S
+            if confirmado and self.tv_ligada and not self.bypass:
+                self.tv_ligada = False
+                return f"EVENTO:PERIGO|DIST:{int(dist)}|IR:{IR_POWER}"
+            return None
+        self._vermelha_desde = None
         if dist > self.green_cm and not self.tv_ligada:
             self.tv_ligada = True
             return f"EVENTO:SEGURA|DIST:{int(dist)}|IR:RELIGAR"
@@ -181,8 +233,10 @@ class SerialSimulada:
         while self._aberta:
             if self.auto:
                 self.distancia_cm = self._distancia_auto()
-            # Ruído pequeno, como o potenciômetro/RSSI real
-            dist = max(20, self.distancia_cm + random.uniform(-2, 2))
+            dist, rssi = self._medir_distancia()
+            # ATENÇÃO firmware: pelo contrato, DIST < 20 é lido como METROS.
+            # Uma estimativa de 15 cm viraria 15 m! Por isso limitamos em 20 cm.
+            dist = max(20.0, dist)
             self.bateria = max(0.0, self.bateria - 0.005)
 
             if time.time() >= self.silencio_ate:  # tag "fora do ar"?
@@ -192,7 +246,7 @@ class SerialSimulada:
                 tv = "LIGADA" if self.tv_ligada else "DESLIGADA"
                 self._publicar(
                     f"STATUS|DIST:{int(dist)}|TV:{tv}"
-                    f"|BATT:{int(self.bateria)}|RSSI:{self._rssi()}"
+                    f"|BATT:{int(self.bateria)}|RSSI:{int(round(rssi))}"
                 )
             time.sleep(self.INTERVALO_STATUS)
 
