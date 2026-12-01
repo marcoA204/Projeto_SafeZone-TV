@@ -14,7 +14,8 @@ Documentação em [docs/](docs/):
 - [fluxo_dados.md](docs/fluxo_dados.md): diagramas do fluxo de dados e dos estados;
 - [limitacoes.md](docs/limitacoes.md): limitações conhecidas e respostas para a banca;
 - [firmware_referencia.md](docs/firmware_referencia.md): lógica da central em C++ (filtro de RSSI, histerese, comandos);
-- [trabalhos_futuros.md](docs/trabalhos_futuros.md): Wi-Fi e múltiplas tags.
+- [trabalhos_futuros.md](docs/trabalhos_futuros.md): Wi-Fi e múltiplas tags;
+- [texto_para_documentacao.md](docs/texto_para_documentacao.md): trechos para atualizar o documento do projeto.
 
 ## Estrutura
 

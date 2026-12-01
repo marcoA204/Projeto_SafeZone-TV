@@ -2,6 +2,8 @@
 
 Este documento lista os pontos fracos do SafeZone TV que conhecemos, o que já foi feito para cada um e o que faríamos na próxima versão.
 
+> O SafeZone TV é uma **medida de apoio** e **não substitui a supervisão de um responsável**. O RSSI estima a proximidade, mas não mede a distância exata.
+
 ---
 
 ## 1. O código IR é "Power", que alterna o estado da TV (liga/desliga)
@@ -20,6 +22,8 @@ Este documento lista os pontos fracos do SafeZone TV que conhecemos, o que já f
 
    A central só envia Power se o sensor disser que a TV está no estado errado, e depois confere se o comando funcionou (reenvia se não).
 3. **HDMI-CEC**: comando de standby pelo cabo HDMI, sem depender de linha de visada. Exige hardware extra.
+
+**Cuidado ao trocar o Uno pelo ESP32:** a mesma tecla pode aparecer com números diferentes conforme a biblioteca. O `0xFD020707` (biblioteca IRremote, no Uno) costuma ser o Power Samsung, que na IRremoteESP8266 aparece como `0xE0E040BF`. Capturem de novo no ESP32 (passo a passo em [firmware_referencia.md](firmware_referencia.md)).
 
 **Resposta curta para a banca:** "O Power do controle IR é alternado, então o sistema assume o estado da TV. A melhoria é medir o estado real com um sensor de luz ou de corrente e só enviar o comando quando necessário. Isso transforma o controle em malha fechada."
 
@@ -69,7 +73,25 @@ Antes, qualquer linha da serial era tratada como "tag viva". Com o ESP32, a cent
 
 ---
 
-## 5. Segurança do dashboard
+## 5. Perda de sinal da tag (decisão de projeto)
+
+**Decisão: manter o estado atual da TV e avisar os responsáveis.**
+
+| Onde a tag estava quando sumiu | Comportamento | Justificativa |
+|---|---|---|
+| Zona Vermelha (TV desligada) | continua desligada | a TV só religa com a tag **vista** na Zona Verde |
+| Zona Verde (TV ligada) | continua ligada | a criança provavelmente saiu da sala ou do alcance |
+| qualquer | dashboard mostra "Tag sem sinal" após 10 s; LED "tag detectada" apaga | os pais ficam sabendo (bateria, tag esquecida) |
+
+A regra se resume a: **"na dúvida, o sistema não libera a TV"**. A histerese garante isso sem lógica extra, porque o religamento exige uma leitura na Zona Verde.
+
+**Por que não desligar a TV sempre que a tag some?** A tag some por instantes mesmo com a criança longe (corpo bloqueando o sinal, interferência). A TV desligaria sem motivo com os adultos assistindo, e um sistema que incomoda acaba sendo desligado pela família.
+
+**Limitação que não tem solução simples:** se a criança **tirar a tag** e se aproximar com a TV ligada, o sistema não percebe, porque ela deixou de ser detectada longe. Isso vale para qualquer solução baseada em algo que a criança carrega. A alternativa seria detectar a presença sem tag (câmera, radar, ultrassom), que o projeto descartou por custo e privacidade.
+
+---
+
+## 6. Segurança do dashboard
 
 - **Modo Pais** exige PIN para ativar e bloqueia por 60 s após 5 erros. O PIN padrão é `1234`; troque com `--pin`.
 - O servidor, por padrão, só aceita conexões do próprio PC (`127.0.0.1`). Com `--host 0.0.0.0`, qualquer aparelho da rede acessa.
@@ -77,7 +99,7 @@ Antes, qualquer linha da serial era tratada como "tag viva". Com o ESP32, a cent
 
 ---
 
-## 6. Outras limitações
+## 7. Outras limitações
 
 | Limitação | Situação |
 |---|---|
