@@ -18,23 +18,27 @@
             <div class="header">
                 <h1 class="app-title">SafeZone <span>TV</span></h1>
                 <div style="display: flex; gap: 8px;">
-                    <div id="badge-bateria" class="status-badge connected">🔋 100%</div>
+                    <!-- Bateria: campo BATT da serial ("--" até chegar o primeiro valor) -->
+                    <div id="badge-bateria" class="status-badge" title="Campo BATT enviado pela central">🔋 --</div>
                     <div id="badge-status" class="status-badge">Desconectado</div>
                 </div>
             </div>
+
+            <!-- Alertas ativos (bateria baixa, tag sem sinal, reconexão...) montados pelo main.js -->
+            <div id="alert-banner" class="alert-banner"></div>
 
             <div class="hardware-panel">
                 <select id="select-porta">
                     <option value="">Selecione a Porta COM</option>
                 </select>
-                <button class="btn-primary" onclick="conectarHardware()">Conectar</button>
+                <button id="btn-conectar" class="btn-primary" onclick="conectarHardware()">Conectar</button>
             </div>
 
-            <!-- Radar de Proximidade -->
+            <!-- Radar de Proximidade (campo DIST da serial) -->
             <div class="radar-container">
                 <div class="radar-header">
                     <span class="radar-title">Distância Estimada</span>
-                    <span id="radar-valor" class="radar-value">2.5m</span>
+                    <span id="radar-valor" class="radar-value">--</span>
                 </div>
                 <div class="radar-bar-bg">
                     <div id="radar-fill" class="radar-bar-fill safe"></div>
@@ -73,13 +77,14 @@
                 <h1 class="app-title">Relatórios & <span>Dados</span></h1>
             </div>
 
-            <!-- Gamificação e Hábitos -->
+            <!-- Tempo de tela segura: segundos acumulados no dia com TV LIGADA e central respondendo
+                 (calculado no app.py, tick_monitor -> tempo_seguro_s) -->
             <div class="tv-card" style="padding: 15px; margin-bottom: 5px;">
                 <div style="font-size: 32px; margin-bottom: 5px;">🏆</div>
                 <div style="color: #94a3b8; font-size: 11px; font-weight: 600; text-transform: uppercase;">Tempo de Tela
                     Segura Hoje</div>
-                <div style="color: #22c55e; font-size: 24px; font-weight: 700;">2h 15m</div>
-                <div style="color: #f8fafc; font-size: 11px; margin-top: 5px;">Excelente comportamento visual!</div>
+                <div id="val-tempo-seguro" style="color: #22c55e; font-size: 24px; font-weight: 700;">0m</div>
+                <div id="msg-tempo-seguro" style="color: #f8fafc; font-size: 11px; margin-top: 5px;">Nenhum dado ainda</div>
             </div>
 
             <!-- Métricas -->
@@ -92,6 +97,21 @@
                     <div class="metric-title">Sinal IR Capturado</div>
                     <div id="val-ir" class="metric-value" style="font-size: 12px; line-height: 24px;">Nenhum</div>
                 </div>
+            </div>
+
+            <!-- Gráfico da distância (GET /api/historico_distancia): mostra a histerese em ação.
+                 Faixas = zonas em vigor; ● vermelho = EVENTO:PERIGO; ● verde = EVENTO:SEGURA -->
+            <div class="grafico-card">
+                <div class="log-title">DISTÂNCIA: ÚLTIMOS 2 MIN</div>
+                <svg id="grafico-dist" viewBox="0 0 300 130" role="img"
+                    aria-label="Gráfico da distância da criança nos últimos 2 minutos"></svg>
+                <div class="grafico-eixo"><span>-2 min</span><span><b style="color: #ef4444;">●</b> desligou&nbsp; <b style="color: #22c55e;">●</b> religou</span><span>agora</span></div>
+            </div>
+
+            <!-- Últimos 7 dias (GET /api/semana, salvo em safezone.db) -->
+            <div class="grafico-card">
+                <div class="log-title">ÚLTIMOS 7 DIAS</div>
+                <div id="semana-lista" class="semana-lista"></div>
             </div>
 
             <!-- Histórico -->
@@ -116,26 +136,28 @@
 
             <div class="log-title" style="margin-top: 5px;">TAGS PAREADAS</div>
 
-            <!-- Card de Tag 1 (A Ativa) -->
-            <div class="switch-card" style="border-color: rgba(34, 197, 94, 0.3); background: rgba(34, 197, 94, 0.05);">
+            <!-- Card da Tag 1: status = heartbeat; bateria = campo BATT; sinal = campo RSSI (dBm) -->
+            <div id="tag1-card" class="switch-card tag-card">
                 <div class="switch-info">
                     <h4 style="display: flex; align-items: center; gap: 8px;">
-                        Tag 1: Joãozinho
-                        <span class="status-badge connected" style="font-size: 9px; padding: 2px 6px;">Ativa</span>
+                        Tag 1
+                        <span id="tag1-badge" class="status-badge" style="font-size: 9px; padding: 2px 6px;">Sem sinal</span>
                     </h4>
-                    <p>Bateria: <span id="bateria-tag1-detalhe">100%</span> | Sinal RSSI: Excelente</p>
+                    <p>Bateria: <span id="bateria-tag1-detalhe">--</span></p>
+                    <p>Sinal RSSI: <span id="rssi-tag1">--</span></p>
+                    <p>Última leitura: <span id="ultima-leitura-tag1">--</span></p>
                 </div>
-                <div class="tv-icon" style="font-size: 24px;">👦</div>
+                <div class="tv-icon" style="font-size: 24px;">🏷️</div>
             </div>
 
-            <!-- Card de Tag 2 (Demonstração de Escala) -->
+            <!-- Slot 2: o sistema atual suporta uma tag; o slot mostra a capacidade futura -->
             <div class="switch-card" style="opacity: 0.6; margin-top: -5px;">
                 <div class="switch-info">
                     <h4 style="display: flex; align-items: center; gap: 8px;">
-                        Tag 2: Reserva
-                        <span class="status-badge" style="font-size: 9px; padding: 2px 6px;">Desativada</span>
+                        Slot 2
+                        <span class="status-badge" style="font-size: 9px; padding: 2px 6px;">Livre</span>
                     </h4>
-                    <p>Clique para parear novo ESP32</p>
+                    <p>Suporte a múltiplas tags previsto para versão futura</p>
                 </div>
                 <div class="tv-icon" style="font-size: 24px;">➕</div>
             </div>
@@ -168,7 +190,16 @@
                     style="width: 100%; cursor: pointer;" onchange="enviarCalibracao(this.value)"
                     oninput="atualizarLabelCalibracao(this.value)">
                 <p style="color: #64748b; font-size: 10px; margin-top: -5px;">Ajuste o limite da Zona Vermelha conforme
-                    os obstáculos e tamanho da sala (0.8m a 2.5m).</p>
+                    os obstáculos e tamanho da sala (0.8m a 2.5m). O novo limite é enviado à central (CFG).</p>
+                <!-- Zonas em vigor (limite_vermelho / limite_verde do /api/status) -->
+                <div class="zonas-legenda">
+                    <span class="zona-chip danger">Vermelha &lt; <b id="zona-red">1.2</b> m</span>
+                    <span class="zona-chip warning">Amarela <b id="zona-amarela">1.2–1.8</b> m</span>
+                    <span class="zona-chip safe">Verde &gt; <b id="zona-green">1.8</b> m</span>
+                </div>
+                <!-- Situação do último CFG: confirmado (ACK:CFG), pendente ou sem confirmação -->
+                <p id="cfg-confirmacao" class="confirmacao"></p>
+                <p id="erro-calibracao" class="erro-texto"></p>
             </div>
 
             <!-- Perfil Noturno -->
@@ -176,7 +207,7 @@
             <div class="switch-card">
                 <div class="switch-info">
                     <h4>Perfil Noturno</h4>
-                    <p>Aumenta o limite de segurança à noite</p>
+                    <p>Afasta as zonas em +50 cm (envia CFG à central)</p>
                 </div>
                 <div id="toggle-noturno" class="toggle-btn" onclick="toggleNoturno()"></div>
             </div>
@@ -188,17 +219,42 @@
                 onclick="rodarDiagnostico()">
                 🛠️ Executar Pre-Flight Check (Diagnóstico)
             </button>
+            <!-- Resultado do diagnóstico (preenchido por rodarDiagnostico) -->
+            <div id="diag-resultado" class="diag-card" style="display: none;"></div>
             <button class="btn-primary"
                 style="padding: 12px; width: 100%; border-radius: 8px; font-size: 12px; background: rgba(239, 68, 68, 0.2); border: 1px solid rgba(239, 68, 68, 0.4); color: #ef4444;"
                 onclick="simularFalha()">
                 🚨 Simular Falha Crítica (Auto-Recovery)
             </button>
+
+            <!-- Painel do Simulador: só aparece com "python app.py --simulate" -->
+            <div id="painel-sim" style="display: none;">
+                <div class="log-title" style="margin-top: 15px;">SIMULADOR (SEM HARDWARE)</div>
+                <div class="switch-card" style="flex-direction: column; align-items: stretch; gap: 10px;">
+                    <div class="switch-info" style="display: flex; justify-content: space-between; align-items: center;">
+                        <h4>Movimento automático</h4>
+                        <div id="toggle-sim-auto" class="toggle-btn active" onclick="toggleSimAuto()"></div>
+                    </div>
+                    <div class="switch-info" style="display: flex; justify-content: space-between;">
+                        <h4>Distância da criança</h4>
+                        <span id="label-sim-dist" style="color: #6366f1; font-weight: bold;">--</span>
+                    </div>
+                    <input type="range" id="slider-sim-dist" min="30" max="350" value="250" style="width: 100%;"
+                        oninput="moverSim(this.value)">
+                    <div style="display: flex; gap: 8px;">
+                        <button class="btn-primary btn-sim" onclick="simComando({bateria: 15})">🔋 Bateria fraca</button>
+                        <button class="btn-primary btn-sim" onclick="simComando({bateria: 90})">🔋 Bateria cheia</button>
+                    </div>
+                    <button class="btn-primary btn-sim" onclick="simComando({silenciar_tag: 15})">📡 Perder sinal da tag (15 s)</button>
+                    <p id="erro-sim" class="erro-texto"></p>
+                </div>
+            </div>
         </div>
 
         <!-- BARRA DE NAVEGAÇÃO INFERIOR -->
         <div class="bottom-nav">
             <div id="nav-inicio" class="nav-item active" onclick="mudarTela('inicio')">
-                <div class="nav-icon">🏠</div>
+                <div class="nav-icon">🏠<span id="nav-alert-dot" class="nav-dot"></span></div>
                 <span>Início</span>
             </div>
             <div id="nav-stats" class="nav-item" onclick="mudarTela('stats')">

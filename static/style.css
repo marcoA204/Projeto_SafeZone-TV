@@ -438,3 +438,234 @@ select {
     font-size: 10px;
     font-weight: 600;
 }
+/* ---------- Alertas ativos (banner da aba Início) ---------- */
+.alert-banner {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.alert-banner:empty {
+    display: none;
+}
+
+.alert-item {
+    padding: 8px 12px;
+    border-radius: 10px;
+    font-size: 11px;
+    font-weight: 600;
+    border: 1px solid;
+}
+
+.alert-item.danger {
+    background: rgba(239, 68, 68, 0.15);
+    border-color: rgba(239, 68, 68, 0.5);
+    color: #fca5a5;
+}
+
+.alert-item.warning {
+    background: rgba(234, 179, 8, 0.15);
+    border-color: rgba(234, 179, 8, 0.5);
+    color: #fde047;
+}
+
+.alert-item.info {
+    background: rgba(99, 102, 241, 0.15);
+    border-color: rgba(99, 102, 241, 0.5);
+    color: #c7d2fe;
+}
+
+/* Ponto vermelho no ícone "Início" quando há alerta */
+.nav-icon {
+    position: relative;
+}
+
+.nav-dot {
+    display: none;
+    position: absolute;
+    top: -2px;
+    right: -6px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #ef4444;
+}
+
+.nav-dot.visible {
+    display: block;
+}
+
+/* ---------- Tag ---------- */
+.tag-card.ativa {
+    border-color: rgba(34, 197, 94, 0.3);
+    background: rgba(34, 197, 94, 0.05);
+}
+
+.tag-card.sem-sinal {
+    border-color: rgba(239, 68, 68, 0.3);
+    background: rgba(239, 68, 68, 0.05);
+}
+
+/* ---------- Calibração: legenda das zonas ---------- */
+.zonas-legenda {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.zona-chip {
+    font-size: 10px;
+    padding: 3px 8px;
+    border-radius: 999px;
+}
+
+.zona-chip.danger {
+    background: rgba(239, 68, 68, 0.2);
+    color: #fca5a5;
+}
+
+.zona-chip.warning {
+    background: rgba(234, 179, 8, 0.2);
+    color: #fde047;
+}
+
+.zona-chip.safe {
+    background: rgba(34, 197, 94, 0.2);
+    color: #86efac;
+}
+
+.erro-texto {
+    color: #ef4444;
+    font-size: 11px;
+}
+
+.erro-texto:empty {
+    display: none;
+}
+
+/* ---------- Resultado do Pre-Flight Check ---------- */
+.diag-card {
+    background: rgba(15, 23, 42, 0.6);
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    border-radius: 12px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 8px;
+}
+
+.diag-titulo {
+    font-size: 12px;
+    font-weight: 700;
+    color: #f8fafc;
+}
+
+.diag-item {
+    font-size: 11px;
+    color: #cbd5e1;
+}
+
+.diag-item small {
+    display: block;
+    color: #64748b;
+    margin-left: 20px;
+}
+
+/* ---------- Simulador ---------- */
+.btn-sim {
+    flex: 1;
+    padding: 8px;
+    border-radius: 8px;
+    font-size: 11px;
+    background: rgba(99, 102, 241, 0.2);
+    border: 1px solid rgba(99, 102, 241, 0.4);
+}
+
+/* ---------- Gráfico de distância e últimos 7 dias (aba Stats) ---------- */
+.grafico-card {
+    background: rgba(15, 23, 42, 0.6);
+    border: 1px solid rgba(148, 163, 184, 0.15);
+    border-radius: 12px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+#grafico-dist {
+    width: 100%;
+    height: auto;
+    display: block;
+}
+
+.grafico-eixo {
+    display: flex;
+    justify-content: space-between;
+    font-size: 9px;
+    color: #64748b;
+}
+
+.grafico-eixo span:nth-child(2) {
+    color: #94a3b8;
+}
+
+.semana-lista {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.semana-linha {
+    display: grid;
+    grid-template-columns: 38px 1fr 64px;
+    align-items: center;
+    gap: 8px;
+    font-size: 10px;
+    color: #94a3b8;
+}
+
+.semana-linha.hoje {
+    color: #f8fafc;
+    font-weight: 600;
+}
+
+.semana-barra {
+    height: 8px;
+    border-radius: 4px;
+    background: rgba(51, 65, 85, 0.6);
+    overflow: hidden;
+}
+
+.semana-barra div {
+    height: 100%;
+    background: #22c55e;
+    border-radius: 4px;
+}
+
+.semana-valor {
+    text-align: right;
+}
+
+.semana-aviso {
+    font-size: 10px;
+    color: #64748b;
+}
+
+/* ---------- Confirmação do CFG (ACK) ---------- */
+.confirmacao {
+    font-size: 10px;
+    color: #64748b;
+}
+
+.confirmacao.ok {
+    color: #22c55e;
+}
+
+.confirmacao.pendente {
+    color: #94a3b8;
+}
+
+.confirmacao.aviso {
+    color: #eab308;
+}
