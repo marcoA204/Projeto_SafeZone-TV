@@ -41,9 +41,9 @@ Como a distância cresce *exponencialmente* com a queda do RSSI, ±3 dBm podem s
 
 **O que o sistema faz** (em camadas):
 1. **Filtro de média móvel**: média das últimas 5 leituras de RSSI antes de converter em distância.
-2. **Histerese** (Vermelha / Amarela / Verde): uma oscilação perto do limite não liga e desliga a TV repetidamente. Para religar, a criança precisa ir até a Verde, 60 cm além.
+2. **Histerese** (Vermelha / Amarela / Verde): uma oscilação perto do limite não liga e desliga a TV repetidamente. Para religar, a criança precisa ir até a Verde, 100 cm além.
 3. **Tempo mínimo na Vermelha**: só desliga se a criança *permanecer* abaixo do limite por 1 s seguido. Um pico isolado de ruído é ignorado. Esse tempo também é a janela dos 3 bipes do aviso prévio.
-4. **Calibração por ambiente**: o limite ajustável (80–250 cm) compensa salas diferentes.
+4. **Calibração por ambiente**: o limite ajustável (80–350 cm) compensa salas diferentes.
 
 Os itens 1 e 3 estão implementados como referência em [simulador.py](../simulador.py) (`_medir_distancia` e `_aplicar_histerese`) e em C++ em [firmware_referencia.md](firmware_referencia.md). Os testes `test_tempo_minimo_na_vermelha` e `test_modelo_rssi_ida_e_volta` cobrem essa lógica.
 

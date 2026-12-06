@@ -7,8 +7,8 @@
  */
 
 // Últimos limites recebidos do servidor (usados no radar e na calibração)
-let limites = { red: 120, green: 180 };
-let calibracaoAtual = 120;
+let limites = { red: 250, green: 350 };
+let calibracaoAtual = 250;
 
 // ---------------------------------------------------------------------
 // Utilidades

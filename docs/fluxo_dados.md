@@ -54,7 +54,7 @@ stateDiagram-v2
     DESLIGADA --> LIGADA: DIST > GREEN\nenvia EVENTO:SEGURA
 ```
 
-Padrões: RED = 120 cm, GREEN = 180 cm. Com o Perfil Noturno, 170/230 cm.
+Padrões: RED = 250 cm, GREEN = 350 cm (iguais aos do firmware da central). Com o Perfil Noturno, 300/400 cm.
 
 ## Conexão serial e auto-recovery
 

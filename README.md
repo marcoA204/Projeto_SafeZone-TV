@@ -94,17 +94,17 @@ Cada comando é uma linha ASCII terminada em `\n`. O app reenvia os três ao con
 
 **Confirmação (opcional), central → app:** depois de aplicar um comando, a central responde `ACK:CFG`, `ACK:BUZZER` ou `ACK:BYPASS`. O dashboard mostra "✔ Confirmado pela central" e o Pre-Flight só dá PASS em Configuração com o ACK. Sem ACK, nada quebra: aparece "sem confirmação".
 
-> O firmware atual do Uno ainda não trata esses comandos (ignora sem efeito colateral) nem envia ACK. A referência está no [simulador.py](simulador.py) (testado) e em C++ em [docs/firmware_referencia.md](docs/firmware_referencia.md).
+> O firmware da central ESP32 em [firmware/central_safezone/central_safezone.ino](firmware/central_safezone/central_safezone.ino) trata esses comandos e responde `ACK`. O firmware antigo do Uno não trata (ignora sem efeito colateral). A lógica de referência está no [simulador.py](simulador.py) (testado); ver também [docs/firmware_referencia.md](docs/firmware_referencia.md).
 
 ## Zonas (histerese)
 
 | Zona | Padrão | Com Perfil Noturno | Ação |
 |---|---|---|---|
-| Vermelha | < 120 cm | < 170 cm | desliga a TV (conta 1 proteção) |
-| Amarela | 120–180 cm | 170–230 cm | mantém desligada ("aguardando recuo") |
-| Verde | > 180 cm | > 230 cm | religa a TV |
+| Vermelha | < 250 cm | < 300 cm | desliga a TV (conta 1 proteção) |
+| Amarela | 250–350 cm | 300–400 cm | mantém desligada ("aguardando recuo") |
+| Verde | > 350 cm | > 400 cm | religa a TV |
 
-`RED` = valor da calibração (80–250 cm; valores fora da faixa são recusados), `GREEN = RED + 60`, e o Perfil Noturno soma +50 cm aos dois limites.
+`RED` = valor da calibração (80–350 cm; valores fora da faixa são recusados), `GREEN = RED + 100`, e o Perfil Noturno soma +50 cm aos dois limites. Os padrões são os mesmos do firmware da central (RED=250, GREEN=350), e o maior valor possível (RED=400, GREEN=500) cabe na faixa que a central aceita (RED 50–400, GREEN até 600).
 
 ## De onde vem cada número da tela
 

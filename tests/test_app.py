@@ -84,19 +84,19 @@ class TestRegras(unittest.TestCase):
         self.assertEqual(A.calcular_zona(181, 120, 180), "VERDE")
 
     def test_limites(self):
-        self.assertEqual(A.calcular_limites(120, False), (120, 180))
-        self.assertEqual(A.calcular_limites(120, True), (170, 230))
+        self.assertEqual(A.calcular_limites(250, False), (250, 350))
+        self.assertEqual(A.calcular_limites(250, True), (300, 400))
 
     def test_histerese_conta_so_transicao(self):
         A.processar_linha("EVENTO:PERIGO|DIST:110|IR:0xFD020707")
         A.processar_linha("EVENTO:PERIGO|DIST:105|IR:0xFD020707")  # repetido
-        A.processar_linha("STATUS|DIST:150|TV:DESLIGADA")
+        A.processar_linha("STATUS|DIST:300|TV:DESLIGADA")
         d = A.dados_sistema
         self.assertEqual(d["alertas_hoje"], 1)
         self.assertEqual(d["estado_tv"], "DESLIGADA")
         self.assertEqual(d["zona"], "AMARELA")
         self.assertEqual(d["ultimo_codigo_ir"], "0xFD020707")
-        A.processar_linha("EVENTO:SEGURA|DIST:190|IR:RELIGAR")
+        A.processar_linha("EVENTO:SEGURA|DIST:380|IR:RELIGAR")
         self.assertEqual(d["estado_tv"], "LIGADA")
         self.assertEqual(d["ultimo_codigo_ir"], "RELIGAR")
         A.processar_linha("EVENTO:PERIGO|DIST:100|IR:0xFD020707")
@@ -162,16 +162,16 @@ class TestRotas(unittest.TestCase):
         A.desconectar(registrar=False)
 
     def test_calibracao_validacao(self):
-        for v in (79, 251, "abc", None, "120.5"):
+        for v in (79, 351, "abc", None, "120.5"):
             r = self.c.post("/api/calibrar", json={"limite": v})
             self.assertEqual(r.status_code, 400, v)
         r = self.c.post("/api/calibrar", json={"limite": "200"})
         self.assertEqual(r.status_code, 200)
-        self.assertEqual((r.json["limite_vermelho"], r.json["limite_verde"]), (200, 260))
+        self.assertEqual((r.json["limite_vermelho"], r.json["limite_verde"]), (200, 300))
 
     def test_noturno(self):
         r = self.c.post("/api/toggle_noturno")
-        self.assertEqual((r.json["limite_vermelho"], r.json["limite_verde"]), (170, 230))
+        self.assertEqual((r.json["limite_vermelho"], r.json["limite_verde"]), (300, 400))
 
     def test_csv(self):
         A.adicionar_log("primeiro; com ponto-e-vírgula")
@@ -195,14 +195,14 @@ class TestRotas(unittest.TestCase):
         self.assertTrue(r.json["sucesso"])
         # CFG enviado após a sincronização
         self.assertTrue(esperar(lambda: A.dados_sistema["ultimo_cfg_ok"] is True))
-        self.assertEqual(A.simulador_atual.red_cm, 120)
+        self.assertEqual((A.simulador_atual.red_cm, A.simulador_atual.green_cm), (250, 350))
 
-        self.c.post("/api/sim", json={"distancia": 90})
-        self.assertTrue(esperar(lambda: A.dados_sistema["estado_tv"] == "DESLIGADA"))
         self.c.post("/api/sim", json={"distancia": 150})
+        self.assertTrue(esperar(lambda: A.dados_sistema["estado_tv"] == "DESLIGADA"))
+        self.c.post("/api/sim", json={"distancia": 300})
         time.sleep(1.2)
         self.assertEqual(A.dados_sistema["estado_tv"], "DESLIGADA")  # amarela mantém
-        self.c.post("/api/sim", json={"distancia": 220})
+        self.c.post("/api/sim", json={"distancia": 450})
         self.assertTrue(esperar(lambda: A.dados_sistema["estado_tv"] == "LIGADA"))
         self.assertEqual(A.dados_sistema["alertas_hoje"], 1)
         self.assertIsNotNone(A.dados_sistema["rssi_dbm"])
@@ -286,7 +286,7 @@ class TestEtapa1(unittest.TestCase):
         d = A.dados_sistema
         self.assertEqual(d["alertas_hoje"], 1)
         self.assertEqual(d["tempo_seguro_s"], 125)
-        self.assertEqual((d["calibracao_cm"], d["limite_vermelho"], d["limite_verde"]), (150, 150, 210))
+        self.assertEqual((d["calibracao_cm"], d["limite_vermelho"], d["limite_verde"]), (150, 150, 250))
         self.assertTrue(any("Zona Vermelha" in e["msg"] for e in d["historico_log"]))
         self.assertFalse(d["modo_pais"])       # Modo Pais nunca é restaurado
 
@@ -310,7 +310,7 @@ class TestEtapa1(unittest.TestCase):
         g = self.c.get("/api/historico_distancia").json
         self.assertEqual([p[1] for p in g["pontos"]], [200, 100])
         self.assertEqual(g["pontos"][1][2], "PERIGO")
-        self.assertEqual((g["red"], g["green"]), (120, 180))
+        self.assertEqual((g["red"], g["green"]), (250, 350))
 
 
 class TestEtapa2(unittest.TestCase):

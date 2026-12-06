@@ -1,5 +1,28 @@
 # Referência para o firmware da central (ESP32 / Arduino)
 
+## Firmware real da central
+
+O firmware usado na central ESP32 está em [firmware/central_safezone/central_safezone.ino](../firmware/central_safezone/central_safezone.ino) (placa "ESP32 Dev Module", biblioteca IRremoteESP8266, 9600 baud). Ele segue o contrato serial do dashboard:
+
+| Ponto do contrato | No firmware |
+|---|---|
+| `STATUS\|DIST:<cm>\|RSSI:<dBm>\|TV:LIGADA\|DESLIGADA` | a cada ~1 s (o scan BLE bloqueia 1 s), com o campo extra `TAG:ON` |
+| Sem `DIST` quando a tag some | sem a tag por mais de 5 s envia só `STATUS\|TV:...\|TAG:OFF` |
+| `DIST` mínimo 20 | `constrain(cm, 20, 999)` |
+| `EVENTO:PERIGO\|DIST\|IR` / `EVENTO:SEGURA\|DIST\|IR:RELIGAR` | sim, com intervalo mínimo de 4 s entre envios IR |
+| `CFG:RED=<cm>;GREEN=<cm>` → `ACK:CFG` | aceita RED 50–400 e GREEN > RED até 600; fora disso responde `EVENTO:CFG_INVALIDO` (sem ACK) e grava os limites na memória (Preferences) |
+| `BUZZER:ON/OFF` → `ACK:BUZZER`, `BYPASS:ON/OFF` → `ACK:BYPASS` | sim (o buzzer fica gravado; o BYPASS não, mas o dashboard o reenvia ao conectar) |
+
+Limites padrão da central: **RED = 250 cm, GREEN = 350 cm**, os mesmos padrões do dashboard. O dashboard envia `CFG` ao (re)conectar, então o valor em vigor é sempre o do dashboard; o maior que ele envia (calibração 350 + Perfil Noturno) é RED=400/GREEN=500, dentro da faixa aceita.
+
+Linhas e comandos extras do firmware, que o dashboard ignora sem efeito colateral:
+- Linhas: `EVENTO:INICIO`, `EVENTO:IR_ATUAL`, `EVENTO:TAG_OK`, `EVENTO:TAG_PERDIDA`, `EVENTO:APRENDER_INICIO`, `EVENTO:APRENDIDO`, `EVENTO:APRENDER_FALHOU`, `EVENTO:TESTE_IR`, `EVENTO:IR_PADRAO`, `EVENTO:CAL1M` (o campo `RSSI:` dela atualiza o RSSI mostrado), `EVENTO:CAL1M_FALHOU`, `EVENTO:CFG_INVALIDO`.
+- Comandos (pelo monitor serial): `LEARN` (aprende o botão Power do controle; também pelo botão BOOT), `TESTIR`, `RESETIR`, `CAL1M` (grava o RSSI atual como RSSI a 1 m), `TVSTATE:ON/OFF`.
+
+As seções abaixo são a referência original, escrita antes do firmware real, com a mesma lógica do simulador.
+
+## Referência original (simulador em C++)
+
 > **Atenção:** este código **não foi testado em hardware**. É a mesma lógica do [simulador.py](../simulador.py), que é testada automaticamente, traduzida para C++ (Arduino/ESP32) com a biblioteca IRremoteESP8266. Use como base. As partes marcadas com `TODO` dependem do hardware: pinos, leitura BLE, buzzer e bateria.
 
 ## O que a central precisa fazer
@@ -44,8 +67,8 @@ const unsigned long PERIODO_MS = 500;       // envio de STATUS
 const unsigned long TAG_PERDIDA_MS = 3000;  // sem anúncio BLE por 3 s = tag não vista
 
 // Estado (alterado pelos comandos do dashboard)
-int  redCm = 120;          // CFG:RED
-int  greenCm = 180;        // CFG:GREEN
+int  redCm = 250;          // CFG:RED   (mesmo padrão do dashboard)
+int  greenCm = 350;        // CFG:GREEN
 bool buzzerOn = true;      // BUZZER:ON/OFF
 bool bypassOn = false;     // BYPASS:ON/OFF (Modo Pais)
 bool tvLigada = true;      // estado que a central ACREDITA (ver docs/limitacoes.md, item 1)
@@ -121,7 +144,7 @@ void aplicarHisterese(int distCm) {
 // ===================== Comandos do dashboard =====================
 void processarComando(String cmd) {
   cmd.trim();
-  if (cmd.startsWith("CFG:")) {                 // CFG:RED=120;GREEN=180
+  if (cmd.startsWith("CFG:")) {                 // CFG:RED=250;GREEN=350
     int iR = cmd.indexOf("RED="), iG = cmd.indexOf("GREEN=");
     if (iR < 0 || iG < 0) return;
     int red = cmd.substring(iR + 4).toInt();    // toInt() para no ';'
