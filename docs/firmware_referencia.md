@@ -9,7 +9,7 @@ O firmware usado na central ESP32 está em [firmware/central_safezone/central_sa
 | `STATUS\|DIST:<cm>\|RSSI:<dBm>\|TV:LIGADA\|DESLIGADA` | a cada ~1 s (o scan BLE bloqueia 1 s), com o campo extra `TAG:ON` |
 | Sem `DIST` quando a tag some | sem a tag por mais de 5 s envia só `STATUS\|TV:...\|TAG:OFF` |
 | `DIST` mínimo 20 | `constrain(cm, 20, 999)` |
-| `EVENTO:PERIGO\|DIST\|IR` / `EVENTO:SEGURA\|DIST\|IR:RELIGAR` | sim, com intervalo mínimo de 4 s entre envios IR |
+| `EVENTO:PERIGO\|DIST\|IR` / `EVENTO:SEGURA\|DIST\|IR:RELIGAR` | sim, com intervalo mínimo de 4 s entre envios IR; depois de desligar, só religa após 15 s (a TV LG ignora o "ligar" logo após desligar) |
 | `CFG:RED=<cm>;GREEN=<cm>` → `ACK:CFG` | aceita RED 50–400 e GREEN > RED até 600; fora disso responde `EVENTO:CFG_INVALIDO` (sem ACK) e grava os limites na memória (Preferences) |
 | `BUZZER:ON/OFF` → `ACK:BUZZER`, `BYPASS:ON/OFF` → `ACK:BYPASS` | sim (o buzzer fica gravado; o BYPASS não, mas o dashboard o reenvia ao conectar) |
 
@@ -17,7 +17,36 @@ Limites padrão da central: **RED = 250 cm, GREEN = 350 cm**, os mesmos padrões
 
 Linhas e comandos extras do firmware, que o dashboard ignora sem efeito colateral:
 - Linhas: `EVENTO:INICIO`, `EVENTO:IR_ATUAL`, `EVENTO:TAG_OK`, `EVENTO:TAG_PERDIDA`, `EVENTO:APRENDER_INICIO`, `EVENTO:APRENDIDO`, `EVENTO:APRENDER_FALHOU`, `EVENTO:TESTE_IR`, `EVENTO:IR_PADRAO`, `EVENTO:CAL1M` (o campo `RSSI:` dela atualiza o RSSI mostrado), `EVENTO:CAL1M_FALHOU`, `EVENTO:CFG_INVALIDO`.
-- Comandos (pelo monitor serial): `LEARN` (aprende o botão Power do controle; também pelo botão BOOT), `TESTIR`, `RESETIR`, `CAL1M` (grava o RSSI atual como RSSI a 1 m), `TVSTATE:ON/OFF`.
+- Comandos (pelo monitor serial): `CAL1M` (grava o RSSI atual como RSSI a 1 m), `TVSTATE:ON/OFF` e os comandos de IR abaixo.
+- Linhas de IR: `EVENTO:IR_ATUAL|PROTO|OFF|ON|REP`, `EVENTO:IR_PRESET`, `EVENTO:APRENDER_IGNORADO`, `EVENTO:IR_PRESET_INVALIDO`, `EVENTO:IRREP_INVALIDO`.
+
+### Códigos IR da TV
+
+A central guarda dois códigos: **OFF**, enviado no `EVENTO:PERIGO`, e **ON**, enviado no `EVENTO:SEGURA`. Eles ficam gravados na memória da placa.
+
+| Comando | O que faz |
+|---|---|
+| `IRPRESET:LG` | **padrão**: NEC `0x20DF10EF` (botão Power, alterna) |
+| `IRPRESET:LG_DISCRETO` | NEC `0x20DFA35C` (POWER OFF) / `0x20DF23DC` (POWER ON). Não alterna, então a TV nunca fica invertida; nem todo modelo LG aceita |
+| `IRPRESET:SAMSUNG` | Samsung `0xE0E040BF` (o padrão antigo; a TV LG ignora este protocolo) |
+| `TESTIR` / `TESTON` | envia o código OFF / ON na hora |
+| `LEARN` | aprende um botão do controle para OFF e ON (também pelo botão BOOT) |
+| `LEARNOFF` / `LEARNON` | aprende só o OFF / só o ON (mesmo protocolo do código atual) |
+| `IRREP:0..3` | repetições do sinal (teste `IRREP:1` se a TV reagir só às vezes) |
+| `RESETIR` | volta ao perfil LG |
+
+**Sem computador (botão BOOT):** a central faz o teste sozinha, ligada só na energia. Os LEDs piscam e o buzzer bipa para confirmar cada ação.
+
+| Botão BOOT | O que faz |
+|---|---|
+| toque rápido | envia o IR: o 1º toque desliga a TV, o 2º liga, e assim por diante |
+| segurar até 1 bipe (2 s) e soltar | troca o perfil: LG → LG_DISCRETO → SAMSUNG; depois pisca 1, 2 ou 3 vezes |
+| segurar até o bipe longo (5 s) e soltar | aprende um botão de um controle IR (mesmo que `LEARN`) |
+| ao ligar a central | pisca 1/2/3 vezes = perfil atual; 4 piscadas longas = código aprendido |
+
+Na primeira inicialização desta versão, um código antigo gravado (formato de 1 código, padrão Samsung) é apagado e a central passa a usar o perfil LG.
+
+**TV LG:** o *Magic Remote* (controle de apontar, com rodinha) fala por Bluetooth/RF e normalmente não serve para o `LEARN`. Use `IRPRESET:LG` ou aprenda com um controle LG comum, de infravermelho.
 
 As seções abaixo são a referência original, escrita antes do firmware real, com a mesma lógica do simulador.
 
