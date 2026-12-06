@@ -65,13 +65,13 @@ def rssi_para_distancia_cm(rssi):
 # Ciclo de ~60 s: criança se aproxima, entra na Vermelha, recua para a
 # Amarela (TV continua desligada), recua para a Verde (TV religa).
 ROTEIRO_AUTO = [
-    (250, 6),
-    (90, 14),   # entra na Zona Vermelha -> PERIGO
-    (90, 6),
-    (150, 8),   # Zona Amarela -> continua desligada ("aguardando recuo")
-    (150, 8),
-    (210, 8),   # Zona Verde -> SEGURA (religa)
-    (250, 10),
+    (420, 6),
+    (150, 14),  # entra na Zona Vermelha -> PERIGO
+    (150, 6),
+    (300, 8),   # Zona Amarela -> continua desligada ("aguardando recuo")
+    (300, 8),
+    (420, 8),   # Zona Verde -> SEGURA (religa); > 400 vale também no Perfil Noturno
+    (420, 10),
 ]
 
 
@@ -86,14 +86,14 @@ class SerialSimulada:
         self.timeout = timeout
 
         # --- Estado "físico" simulado ---
-        self.distancia_cm = 250.0
+        self.distancia_cm = 420.0
         self.bateria = 87.0
         self.auto = True              # segue ROTEIRO_AUTO
         self.silencio_ate = 0.0       # tag "sem sinal" até este instante
 
         # --- Estado da central (o que o firmware guarda) ---
-        self.red_cm = 120
-        self.green_cm = 180
+        self.red_cm = 250             # mesmos padrões do firmware
+        self.green_cm = 350
         self.buzzer = True
         self.bypass = False
         self.tv_ligada = True
@@ -152,7 +152,7 @@ class SerialSimulada:
     # ------------------------------------------------------------------
     def definir_distancia(self, cm):
         self.auto = False
-        self.distancia_cm = float(max(20, min(400, cm)))
+        self.distancia_cm = float(max(20, min(500, cm)))
 
     def silenciar_tag(self, segundos):
         self.silencio_ate = time.time() + segundos
@@ -164,7 +164,7 @@ class SerialSimulada:
         """Interpreta o protocolo app -> central e confirma com ACK:<TIPO>."""
         try:
             if cmd.startswith("CFG:"):
-                # CFG:RED=120;GREEN=180
+                # CFG:RED=250;GREEN=350
                 pares = dict(p.split("=") for p in cmd[4:].split(";"))
                 red, green = int(pares["RED"]), int(pares["GREEN"])
                 if not 0 < red < green:

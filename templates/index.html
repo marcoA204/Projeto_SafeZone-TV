@@ -184,18 +184,18 @@
             <div class="switch-card" style="flex-direction: column; align-items: flex-start; gap: 12px;">
                 <div class="switch-info" style="width: 100%; display: flex; justify-content: space-between;">
                     <h4>Sensibilidade do Radar (Histerese)</h4>
-                    <span id="label-calibracao" style="color: #6366f1; font-weight: bold;">1.2m</span>
+                    <span id="label-calibracao" style="color: #6366f1; font-weight: bold;">2.5m</span>
                 </div>
-                <input type="range" id="slider-calibracao" min="80" max="250" value="120"
+                <input type="range" id="slider-calibracao" min="80" max="350" value="250"
                     style="width: 100%; cursor: pointer;" onchange="enviarCalibracao(this.value)"
                     oninput="atualizarLabelCalibracao(this.value)">
                 <p style="color: #64748b; font-size: 10px; margin-top: -5px;">Ajuste o limite da Zona Vermelha conforme
-                    os obstáculos e tamanho da sala (0.8m a 2.5m). O novo limite é enviado à central (CFG).</p>
+                    os obstáculos e tamanho da sala (0.8m a 3.5m). O novo limite é enviado à central (CFG).</p>
                 <!-- Zonas em vigor (limite_vermelho / limite_verde do /api/status) -->
                 <div class="zonas-legenda">
-                    <span class="zona-chip danger">Vermelha &lt; <b id="zona-red">1.2</b> m</span>
-                    <span class="zona-chip warning">Amarela <b id="zona-amarela">1.2–1.8</b> m</span>
-                    <span class="zona-chip safe">Verde &gt; <b id="zona-green">1.8</b> m</span>
+                    <span class="zona-chip danger">Vermelha &lt; <b id="zona-red">2.5</b> m</span>
+                    <span class="zona-chip warning">Amarela <b id="zona-amarela">2.5–3.5</b> m</span>
+                    <span class="zona-chip safe">Verde &gt; <b id="zona-green">3.5</b> m</span>
                 </div>
                 <!-- Situação do último CFG: confirmado (ACK:CFG), pendente ou sem confirmação -->
                 <p id="cfg-confirmacao" class="confirmacao"></p>
@@ -239,7 +239,7 @@
                         <h4>Distância da criança</h4>
                         <span id="label-sim-dist" style="color: #6366f1; font-weight: bold;">--</span>
                     </div>
-                    <input type="range" id="slider-sim-dist" min="30" max="350" value="250" style="width: 100%;"
+                    <input type="range" id="slider-sim-dist" min="30" max="500" value="420" style="width: 100%;"
                         oninput="moverSim(this.value)">
                     <div style="display: flex; gap: 8px;">
                         <button class="btn-primary btn-sim" onclick="simComando({bateria: 15})">🔋 Bateria fraca</button>

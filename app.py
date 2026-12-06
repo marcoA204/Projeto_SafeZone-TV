@@ -25,7 +25,10 @@ PROTOCOLO DE COMANDOS  app -> central   (a implementar no firmware ESP32)
                               RED   = início da Zona Vermelha (desliga se DIST < RED)
                               GREEN = início da Zona Verde   (religa  se DIST > GREEN)
                               Entre RED e GREEN (Amarela) a TV mantém o estado.
-                              Ex.: CFG:RED=120;GREEN=180
+                              Ex.: CFG:RED=250;GREEN=350
+                              A central (firmware/central_safezone) aceita
+                              RED 50-400 e GREEN > RED, até 600; fora disso
+                              responde EVENTO:CFG_INVALIDO (sem ACK).
     BUZZER:ON | BUZZER:OFF    liga/desliga o aviso prévio de 3 bipes.
     BYPASS:ON | BYPASS:OFF    Modo Pais: com ON a central NÃO desliga a TV.
   O app reenvia os três comandos sempre que (re)conecta, para a central
@@ -41,11 +44,14 @@ PROTOCOLO DE COMANDOS  app -> central   (a implementar no firmware ESP32)
 ------------------------------------------------------------------------
 HISTERESE (padrão)
 ------------------------------------------------------------------------
-  Vermelha < 120 cm  -> desliga a TV
-  Amarela 120-180 cm -> mantém desligada ("aguardando recuo")
-  Verde   > 180 cm   -> religa
-  RED vem da calibração (80-250 cm); GREEN = RED + 60 cm.
-  Perfil Noturno soma +50 cm aos dois limites.
+  Vermelha < 250 cm  -> desliga a TV
+  Amarela 250-350 cm -> mantém desligada ("aguardando recuo")
+  Verde   > 350 cm   -> religa
+  RED vem da calibração (80-350 cm); GREEN = RED + 100 cm.
+  Perfil Noturno soma +50 cm aos dois limites (padrão 300/400).
+  Mesmos padrões do firmware da central (RED=250, GREEN=350). O pior caso
+  (calibração 350 + noturno) dá RED=400/GREEN=500, dentro da faixa aceita
+  pela central (RED 50-400, GREEN até 600).
 
 ------------------------------------------------------------------------
 THREADS
@@ -94,8 +100,8 @@ BAUD = 9600
 HEARTBEAT_TIMEOUT_S = 10        # sem linhas por 10 s => tag sem sinal
 BATERIA_BAIXA = 20              # % abaixo da qual alertamos
 MAX_TENTATIVAS_RECONEXAO = 5    # auto-recovery desiste depois disso
-CALIB_MIN, CALIB_MAX = 80, 250  # faixa aceita para o limite da Zona Vermelha
-LARGURA_AMARELA_CM = 60         # GREEN = RED + 60
+CALIB_MIN, CALIB_MAX = 80, 350  # faixa aceita para o limite da Zona Vermelha
+LARGURA_AMARELA_CM = 100        # GREEN = RED + 100
 OFFSET_NOTURNO_CM = 50          # Perfil Noturno afasta os limites
 DURACAO_MODO_PAIS_S = 3600      # 1 hora
 MAX_LOG = 200
@@ -136,9 +142,9 @@ dados_sistema = {
     "rssi_dbm": None,               # campo RSSI (opcional)
     "buzzer_ativo": True,
     "perfil_noturno": False,
-    "calibracao_cm": 120,
-    "limite_vermelho": 120,
-    "limite_verde": 180,
+    "calibracao_cm": 250,
+    "limite_vermelho": 250,
+    "limite_verde": 350,
     "ultimo_cfg_ok": None,          # True/False após tentar enviar CFG
     "ultima_linha_ts": None,        # epoch da última linha recebida
     "ultima_dist_ts": None,         # epoch da última DIST recebida
@@ -842,7 +848,7 @@ def toggle_noturno():
 
 @app.route("/api/calibrar", methods=["POST"])
 def calibrar():
-    """Define o limite da Zona Vermelha (80-250 cm) e envia CFG à central."""
+    """Define o limite da Zona Vermelha (80-350 cm) e envia CFG à central."""
     valor = (request.get_json(silent=True) or {}).get("limite")
     try:
         limite = int(str(valor).strip())
