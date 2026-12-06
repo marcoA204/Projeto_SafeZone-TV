@@ -9,26 +9,43 @@
 //       < RED   -> PERIGO : desliga a TV (IR) uma vez
 //       > GREEN -> SEGURA : religa a TV (IR) uma vez
 //       entre   -> histerese: mantem o estado ("aguardando recuo")
-//  3) MODO APRENDIZADO: aprende o botao liga/desliga do controle da TV
-//     (receptor VS1838B) e guarda na memoria (Preferences)
+//  3) Codigos IR: perfis prontos (LG, LG_DISCRETO, SAMSUNG) ou MODO
+//     APRENDIZADO com o controle da TV (receptor VS1838B). Fica na memoria.
+//     Padrao: LG (NEC 0x20DF10EF, botao Power).
 //  4) Fala com o dashboard pela Serial (formato abaixo)
 //
 // Pinos:
 //   D13 -> base do BC337 (LED IR)        D4  <- OUT do VS1838B (receptor IR)
 //   D26 -> LED azul (TV ligada/segura)   D27 -> LED amarelo (alerta)
-//   D25 -> buzzer                        BOOT (GPIO0) = botao "aprender"
+//   D25 -> buzzer                        BOOT (GPIO0) = botao de teste
 //   VS1838B: VCC -> 3V3 (NAO use 5V), GND -> GND, OUT -> D4
+//
+// Botao BOOT (teste sem computador; LEDs piscam e o buzzer bipa juntos):
+//   toque rapido      -> envia o IR: 1o toque DESLIGA, 2o LIGA, e assim por diante
+//   segurar 2 s (1 bipe) e soltar  -> troca o perfil: LG -> LG_DISCRETO -> SAMSUNG
+//                                     depois pisca 1, 2 ou 3 vezes = perfil escolhido
+//   segurar 5 s (bipe longo) e soltar -> aprende o botao de um controle IR
+//   Ao ligar, pisca 1/2/3 vezes = perfil atual (4 piscadas longas = codigo aprendido)
 //
 // Saida Serial (linhas):
 //   STATUS|DIST:149|RSSI:-62|TV:LIGADA|TAG:ON   (TAG:OFF = tag sem sinal ha >5 s)
 //   EVENTO:TAG_PERDIDA / EVENTO:TAG_OK
-//   EVENTO:PERIGO|DIST:110|IR:0xFD020707
+//   EVENTO:PERIGO|DIST:110|IR:0x20DF10EF
 //   EVENTO:SEGURA|DIST:190|IR:RELIGAR
-//   EVENTO:APRENDIDO|PROTO:NEC|IR:0xFD020707
+//   EVENTO:APRENDIDO|PROTO:NEC|IR:0x20DF10EF|USO:AMBOS
+//   EVENTO:IR_ATUAL|PROTO:NEC|OFF:0x20DF10EF|ON:0x20DF10EF|REP:0
 //
 // Comandos aceitos (terminados em \n):
-//   LEARN | TESTIR | RESETIR | CAL1M | TVSTATE:ON / TVSTATE:OFF
-//   BUZZER:ON / BUZZER:OFF | BYPASS:ON / BYPASS:OFF | CFG:RED=250;GREEN=350
+//   IR:   IRPRESET:LG | IRPRESET:LG_DISCRETO | IRPRESET:SAMSUNG
+//         TESTIR (envia o codigo de DESLIGAR) | TESTON (envia o de LIGAR)
+//         LEARN (aprende 1 botao p/ ligar e desligar) | LEARNOFF | LEARNON
+//         IRREP:0..3 (repeticoes do sinal) | RESETIR (volta ao perfil LG)
+//   Outros: CAL1M | TVSTATE:ON / TVSTATE:OFF | BUZZER:ON / BUZZER:OFF
+//           BYPASS:ON / BYPASS:OFF | CFG:RED=250;GREEN=350
+//
+// TV LG: o "Magic Remote" (controle de apontar) fala por Bluetooth/RF e
+// quase nunca serve para o LEARN. Use IRPRESET:LG (ou LG_DISCRETO), ou
+// aprenda com um controle LG comum (infravermelho).
 // ============================================================
 #include <Arduino.h>
 #include <BLEDevice.h>
@@ -56,14 +73,26 @@ const int    AVG_SAMPLES     = 8;      // tamanho da media movel
 const unsigned long TAG_LOST_MS   = 5000;  // sem ver a tag por 5 s => "longe"
 const unsigned long IR_COOLDOWN_MS= 4000;  // intervalo minimo entre envios IR
 const uint32_t LEARN_TIMEOUT_MS   = 15000;
+// Depois de desligar, a TV leva alguns segundos para aceitar o "ligar" de
+// novo. A central so religa depois deste tempo.
+const unsigned long ESPERA_RELIGAR_MS = 15000;
 
-// IR padrao (usado se nada foi aprendido): Samsung, botao power.
-// O Uno/IRremote mostrou Raw-Data 0xFD020707 (LSB first) = 0xE0E040BF no formato
-// da IRremoteESP8266 (MSB first). Mesmo botao, so muda a ordem dos bits.
-const int      DEF_IR_TYPE  = SAMSUNG;
-const uint64_t DEF_IR_VALUE = 0xE0E040BFULL;
-const int      IR_REPEATS   = 0;   // se a TV nao reagir, teste 1
-const int      DEF_IR_BITS  = 32;
+// Perfis de IR. "off" = enviado para DESLIGAR (PERIGO), "on" = para RELIGAR.
+//  LG          : protocolo NEC, botao Power (alterna liga/desliga)
+//  LG_DISCRETO : NEC, codigos separados POWER OFF / POWER ON (nao alternam,
+//                entao a TV nunca fica "invertida"). Nem todo modelo aceita.
+//  SAMSUNG     : botao Power Samsung. O Uno/IRremote mostrava 0xFD020707
+//                (LSB first) = 0xE0E040BF na IRremoteESP8266 (MSB first).
+// A TV LG ignora o protocolo SAMSUNG: era o padrao antigo deste firmware.
+struct IrPreset { const char* nome; decode_type_t tipo; uint64_t off; uint64_t on; uint16_t bits; };
+const IrPreset PRESETS[] = {
+  {"LG",          NEC,     0x20DF10EFULL, 0x20DF10EFULL, 32},
+  {"LG_DISCRETO", NEC,     0x20DFA35CULL, 0x20DF23DCULL, 32},
+  {"SAMSUNG",     SAMSUNG, 0xE0E040BFULL, 0xE0E040BFULL, 32},
+};
+const int N_PRESETS     = sizeof(PRESETS) / sizeof(PRESETS[0]);
+const int PRESET_PADRAO = 0;   // LG
+const int IR_VERSAO     = 2;   // muda o formato salvo: apaga o codigo antigo (Samsung)
 
 // ---------- Estado ----------
 Preferences prefs;
@@ -72,8 +101,8 @@ IRrecv irrecv(PIN_IR_RX, 1024, 50, true);
 decode_results irResults;
 BLEScan* pScan;
 
-int      irType, irBits;
-uint64_t irValue;
+int      irType, irBits, irRepeats = 0;
+uint64_t irOff, irOn;            // codigo para desligar / para religar
 int      redCm = 250, greenCm = 350;
 int      txPower = -59;          // RSSI medido a 1 m (calibre com CAL1M)
 bool     buzzerOn = true, bypass = false;
@@ -86,12 +115,26 @@ volatile int  lastRssiRaw = 0;
 String   cmdBuf;
 
 // ---------- Utilidades ----------
-void beep(int ms) {
-  if (!buzzerOn) return;
+// Bipa mesmo com o buzzer desligado (retorno do botao BOOT)
+void beepForcado(int ms) {
   unsigned long t = millis();
   while (millis() - t < (unsigned long)ms) {
     digitalWrite(PIN_BUZZER, HIGH); delayMicroseconds(250);
     digitalWrite(PIN_BUZZER, LOW);  delayMicroseconds(250);
+  }
+}
+
+void beep(int ms) {
+  if (buzzerOn) beepForcado(ms);
+}
+
+// Pisca os dois LEDs (e bipa) n vezes: retorno visual do botao BOOT
+void sinalizar(int n, int ms) {
+  for (int i = 0; i < n; i++) {
+    digitalWrite(PIN_LED_AZUL, HIGH); digitalWrite(PIN_LED_AMARELO, HIGH);
+    beepForcado(ms);
+    digitalWrite(PIN_LED_AZUL, LOW);  digitalWrite(PIN_LED_AMARELO, LOW);
+    delay(250);
   }
 }
 
@@ -101,19 +144,58 @@ void printHex(uint64_t v) {
   if (hi) Serial.printf("%X%08X", hi, lo); else Serial.printf("%X", lo);
 }
 
+void salvarIR() {
+  prefs.putInt("irType", irType); prefs.putInt("irBits", irBits);
+  prefs.putULong64("irOff", irOff); prefs.putULong64("irOn", irOn);
+}
+
+void aplicarPreset(int i) {
+  irType = PRESETS[i].tipo; irBits = PRESETS[i].bits;
+  irOff = PRESETS[i].off;   irOn = PRESETS[i].on;
+  salvarIR();
+}
+
+// Indice do perfil em uso, ou -1 se o codigo foi aprendido
+int presetAtual() {
+  for (int k = 0; k < N_PRESETS; k++)
+    if (irType == PRESETS[k].tipo && irOff == PRESETS[k].off && irOn == PRESETS[k].on) return k;
+  return -1;
+}
+
+void sinalizarPerfil() {
+  int k = presetAtual();
+  if (k >= 0) sinalizar(k + 1, 150); else sinalizar(4, 400);
+}
+
+void imprimirIR(const char* evento) {
+  Serial.print(evento); Serial.print("|PROTO:"); Serial.print(typeToString((decode_type_t)irType));
+  Serial.print("|OFF:"); printHex(irOff);
+  Serial.print("|ON:");  printHex(irOn);
+  Serial.print("|REP:"); Serial.println(irRepeats);
+}
+
 void loadConfig() {
   prefs.begin("safezone", false);
-  irType  = prefs.getInt("irType", DEF_IR_TYPE);
-  irBits  = prefs.getInt("irBits", DEF_IR_BITS);
-  irValue = prefs.getULong64("irValue", DEF_IR_VALUE);
+  // Formato antigo (1 codigo so, padrao Samsung): descarta e usa o perfil LG
+  if (prefs.getInt("irVer", 1) < IR_VERSAO) {
+    prefs.remove("irType"); prefs.remove("irBits"); prefs.remove("irValue");
+    prefs.putInt("irVer", IR_VERSAO);
+  }
+  const IrPreset& p = PRESETS[PRESET_PADRAO];
+  irType  = prefs.getInt("irType", p.tipo);
+  irBits  = prefs.getInt("irBits", p.bits);
+  irOff   = prefs.getULong64("irOff", p.off);
+  irOn    = prefs.getULong64("irOn", p.on);
+  irRepeats = prefs.getInt("irRep", 0);
   redCm   = prefs.getInt("red", 250);
   greenCm = prefs.getInt("green", 350);
   txPower = prefs.getInt("txPow", -59);
   buzzerOn= prefs.getBool("buzzer", true);
 }
 
-void sendIR() {
-  irsend.send((decode_type_t)irType, irValue, irBits, IR_REPEATS);
+// desligar=true envia o codigo OFF; false envia o ON
+void sendIR(bool desligar) {
+  irsend.send((decode_type_t)irType, desligar ? irOff : irOn, irBits, irRepeats);
   lastIr = millis();
 }
 
@@ -143,8 +225,9 @@ int distanciaCm(int rssi) {
 }
 
 // ---------- Aprendizado do controle ----------
-void aprender() {
-  Serial.println("EVENTO:APRENDER_INICIO|MSG:aponte o controle e aperte LIGAR/DESLIGAR");
+// uso: 0 = o mesmo botao liga e desliga | 1 = so DESLIGAR | 2 = so LIGAR
+void aprender(int uso) {
+  Serial.println("EVENTO:APRENDER_INICIO|MSG:aponte o controle para o receptor e aperte o botao");
   irrecv.enableIRIn();
   unsigned long t0 = millis();
   bool ok = false;
@@ -156,14 +239,25 @@ void aprender() {
       bool valido = !irResults.repeat && irResults.decode_type != UNKNOWN &&
                     !hasACState(irResults.decode_type) && irResults.bits > 0 &&
                     irResults.bits <= 64;
-      if (valido) {
-        irType = irResults.decode_type; irValue = irResults.value; irBits = irResults.bits;
-        prefs.putInt("irType", irType); prefs.putInt("irBits", irBits);
-        prefs.putULong64("irValue", irValue);
+      // LEARNOFF/LEARNON guardam 1 codigo so: precisa ser do mesmo protocolo
+      bool mesmoProto = uso == 0 || irResults.decode_type == irType;
+      if (valido && mesmoProto) {
+        irType = irResults.decode_type; irBits = irResults.bits;
+        if (uso != 2) irOff = irResults.value;
+        if (uso != 1) irOn  = irResults.value;
+        salvarIR();
         Serial.print("EVENTO:APRENDIDO|PROTO:");
         Serial.print(typeToString((decode_type_t)irType));
-        Serial.print("|IR:"); printHex(irValue); Serial.println();
+        Serial.print("|IR:"); printHex(irResults.value);
+        Serial.println(uso == 0 ? "|USO:AMBOS" : uso == 1 ? "|USO:DESLIGAR" : "|USO:LIGAR");
         ok = true;
+      } else if (!irResults.repeat) {
+        // Ajuda no diagnostico: algo chegou, mas nao serve
+        Serial.print("EVENTO:APRENDER_IGNORADO|PROTO:");
+        Serial.print(typeToString(irResults.decode_type));
+        Serial.print("|BITS:"); Serial.print(irResults.bits);
+        Serial.println(valido ? "|MSG:protocolo diferente do codigo atual"
+                              : "|MSG:sinal nao reconhecido, tente de novo");
       }
       irrecv.resume();
       if (ok) break;
@@ -176,12 +270,79 @@ void aprender() {
   beep(ok ? 150 : 500);
 }
 
+// ---------- Botao BOOT ----------
+// O scan BLE bloqueia o loop por 1 s; a interrupcao garante que um toque
+// rapido no meio do scan nao se perca.
+volatile bool          botaoApertado = false;   // esta pressionado agora
+volatile bool          botaoPronto   = false;   // houve um toque completo
+volatile unsigned long botaoDesde = 0, botaoDuracao = 0;
+bool proximoTesteDesliga = true;                 // alterna DESLIGA / LIGA
+
+void IRAM_ATTR isrBotao() {
+  unsigned long agora = millis();
+  if (digitalRead(PIN_LEARN) == LOW) {
+    if (!botaoApertado) { botaoApertado = true; botaoDesde = agora; }
+  } else if (botaoApertado) {
+    botaoApertado = false;
+    if (agora - botaoDesde >= 50) { botaoDuracao = agora - botaoDesde; botaoPronto = true; }  // debounce
+  }
+}
+
+void tratarBotao() {
+  // Ainda segurando: espera soltar, avisando ao passar de 2 s e de 5 s
+  if (botaoApertado) {
+    bool aviso2 = false, aviso5 = false;
+    while (botaoApertado && millis() - botaoDesde < 15000) {
+      unsigned long t = millis() - botaoDesde;
+      if (!aviso2 && t >= 2000) { aviso2 = true; sinalizar(1, 80); }
+      if (!aviso5 && t >= 5000) { aviso5 = true; sinalizar(1, 600); }
+      delay(10);
+    }
+  }
+  if (!botaoPronto) return;
+  unsigned long dur = botaoDuracao;
+  botaoPronto = false;
+
+  if (dur >= 5000) {
+    aprender(0);
+  } else if (dur >= 2000) {
+    int k = (presetAtual() + 1) % N_PRESETS;      // aprendido (-1) -> LG
+    aplicarPreset(k);
+    proximoTesteDesliga = true;
+    Serial.print("EVENTO:IR_PRESET|NOME:"); Serial.println(PRESETS[k].nome);
+    imprimirIR("EVENTO:IR_ATUAL");
+    delay(400);
+    sinalizarPerfil();
+  } else {
+    sendIR(proximoTesteDesliga);
+    Serial.print("EVENTO:TESTE_IR|IR:"); printHex(proximoTesteDesliga ? irOff : irOn);
+    Serial.println(proximoTesteDesliga ? "|ACAO:DESLIGAR" : "|ACAO:LIGAR");
+    proximoTesteDesliga = !proximoTesteDesliga;
+    sinalizar(1, 60);
+  }
+}
+
 // ---------- Comandos pela Serial ----------
 void handleCmd(String c) {
   c.trim(); c.toUpperCase();
-  if (c == "LEARN")        aprender();
-  else if (c == "TESTIR")  { sendIR(); Serial.print("EVENTO:TESTE_IR|IR:"); printHex(irValue); Serial.println(); }
-  else if (c == "RESETIR") { prefs.remove("irType"); prefs.remove("irBits"); prefs.remove("irValue"); loadConfig(); Serial.println("EVENTO:IR_PADRAO"); }
+  if (c == "LEARN")           aprender(0);
+  else if (c == "LEARNOFF")   aprender(1);
+  else if (c == "LEARNON")    aprender(2);
+  else if (c == "TESTIR")  { sendIR(true);  Serial.print("EVENTO:TESTE_IR|IR:"); printHex(irOff); Serial.println(); }
+  else if (c == "TESTON")  { sendIR(false); Serial.print("EVENTO:TESTE_IR|IR:"); printHex(irOn);  Serial.println(); }
+  else if (c == "RESETIR") { aplicarPreset(PRESET_PADRAO); imprimirIR("EVENTO:IR_PADRAO"); }
+  else if (c.startsWith("IRPRESET:")) {
+    String nome = c.substring(9);
+    int i = -1;
+    for (int k = 0; k < N_PRESETS; k++) if (nome == PRESETS[k].nome) i = k;
+    if (i >= 0) { aplicarPreset(i); Serial.print("EVENTO:IR_PRESET|NOME:"); Serial.println(nome); imprimirIR("EVENTO:IR_ATUAL"); }
+    else Serial.println("EVENTO:IR_PRESET_INVALIDO|MSG:use LG, LG_DISCRETO ou SAMSUNG");
+  }
+  else if (c.startsWith("IRREP:")) {
+    int n = c.substring(6).toInt();
+    if (n >= 0 && n <= 3) { irRepeats = n; prefs.putInt("irRep", n); imprimirIR("EVENTO:IR_ATUAL"); }
+    else Serial.println("EVENTO:IRREP_INVALIDO|MSG:use 0 a 3");
+  }
   else if (c == "CAL1M")   { if (rssiCount) { txPower = avgRssi(); prefs.putInt("txPow", txPower); Serial.print("EVENTO:CAL1M|RSSI:"); Serial.println(txPower); } else Serial.println("EVENTO:CAL1M_FALHOU|MSG:tag nao detectada"); }
   else if (c == "TVSTATE:ON")  tvLigada = true;
   else if (c == "TVSTATE:OFF") tvLigada = false;
@@ -214,6 +375,7 @@ void setup() {
   Serial.begin(BAUD);
   pinMode(PIN_LED_AZUL, OUTPUT); pinMode(PIN_LED_AMARELO, OUTPUT);
   pinMode(PIN_BUZZER, OUTPUT);   pinMode(PIN_LEARN, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(PIN_LEARN), isrBotao, CHANGE);
   digitalWrite(PIN_LED_AZUL, LOW); digitalWrite(PIN_LED_AMARELO, LOW);
 
   loadConfig();
@@ -227,9 +389,10 @@ void setup() {
   pScan->setWindow(99);
 
   Serial.println("EVENTO:INICIO|MSG:SafeZone central pronta");
-  Serial.print("EVENTO:IR_ATUAL|PROTO:"); Serial.print(typeToString((decode_type_t)irType));
-  Serial.print("|IR:"); printHex(irValue); Serial.println();
+  imprimirIR("EVENTO:IR_ATUAL");
   beep(100);
+  delay(300);
+  sinalizarPerfil();      // 1 = LG, 2 = LG_DISCRETO, 3 = SAMSUNG, 4 longas = aprendido
 }
 
 void loop() {
@@ -238,7 +401,7 @@ void loop() {
   pScan->clearResults();
 
   readSerial();
-  if (digitalRead(PIN_LEARN) == LOW) { delay(40); if (digitalRead(PIN_LEARN) == LOW) aprender(); }
+  tratarBotao();
 
   // tag perdida por muito tempo => considera longe (limpa media)
   bool visivel = rssiCount > 0 && (millis() - lastSeen) < TAG_LOST_MS;
@@ -249,11 +412,12 @@ void loop() {
   bool podeEnviar = !bypass && (millis() - lastIr) > IR_COOLDOWN_MS;
 
   if (visivel && dist < redCm && tvLigada && podeEnviar) {
-    sendIR(); tvLigada = false;
-    Serial.printf("EVENTO:PERIGO|DIST:%d|IR:", dist); printHex(irValue); Serial.println();
+    sendIR(true); tvLigada = false;
+    Serial.printf("EVENTO:PERIGO|DIST:%d|IR:", dist); printHex(irOff); Serial.println();
     beep(400);
-  } else if (visivel && dist > greenCm && !tvLigada && podeEnviar) {
-    sendIR(); tvLigada = true;
+  } else if (visivel && dist > greenCm && !tvLigada && podeEnviar &&
+             (millis() - lastIr) > ESPERA_RELIGAR_MS) {
+    sendIR(false); tvLigada = true;
     Serial.printf("EVENTO:SEGURA|DIST:%d|IR:RELIGAR\n", dist);
     beep(120);
   }
