@@ -282,6 +282,8 @@ async function atualizarDashboard() {
         conf.className = 'confirmacao ' + classe;
         conf.textContent = texto;
 
+        atualizarCalibracaoDistancia(data);
+
     } catch (e) {
         console.error("Erro ao atualizar dashboard:", e);
     }
@@ -403,6 +405,43 @@ async function enviarCalibracao(valor) {
         atualizarLabelCalibracao(calibracaoAtual);
     } else {
         erro.textContent = '';
+    }
+}
+
+// Calibração da distância (a central mede o sinal da tag a 1 m e a 3 m)
+async function calibrarDistancia(ponto) {
+    const st = document.getElementById('cal-status');
+    const { ok, data } = await postJSON('/api/calibrar_distancia', { ponto });
+    if (!ok) {
+        st.className = 'confirmacao aviso';
+        st.textContent = '⚠ ' + (data.erro || 'Não foi possível calibrar.');
+    }
+}
+
+function atualizarCalibracaoDistancia(data) {
+    document.getElementById('cal-rssi-1m').innerText = data.cal_rssi_1m === null ? '--' : `${data.cal_rssi_1m} dBm`;
+    document.getElementById('cal-n').innerText = data.cal_n === null ? '--' : data.cal_n.toFixed(2);
+
+    const conectado = data.status_conexao === 'Conectado';
+    const ocupado = data.cal_estado === 'enviado' || data.cal_estado === 'medindo';
+    ['btn-cal-100', 'btn-cal-300'].forEach(id => { document.getElementById(id).disabled = !conectado || ocupado; });
+
+    const ponto = data.cal_ponto_cm ? metros(data.cal_ponto_cm) + ' m' : '';
+    const textos = {
+        enviado: ['pendente', `⏳ Pedido enviado à central (${ponto})...`],
+        medindo: ['pendente', `⏳ Medindo a ${ponto}: deixe a tag parada (8 s)...`],
+        ok: ['ok', data.cal_ponto_cm === 100
+            ? '✔ 1 m concluído. Agora coloque a tag a 3 m e clique em "Medir a 3 m".'
+            : `✔ Calibração concluída (${ponto}). A distância já usa os novos valores.`],
+        falhou: ['aviso', `⚠ Falhou: ${data.cal_msg || 'motivo não informado'}`],
+        sem_resposta: ['aviso', '⚠ A central não respondeu (firmware sem calibração?).'],
+    };
+    const [classe, texto] = textos[data.cal_estado] || ['', conectado ? '' : 'Conecte a central para calibrar.'];
+    const st = document.getElementById('cal-status');
+    // Erro da última tentativa (ex.: medição em andamento) fica até o próximo estado
+    if (data.cal_estado || !st.textContent.startsWith('⚠')) {
+        st.className = 'confirmacao ' + classe;
+        st.textContent = texto;
     }
 }
 

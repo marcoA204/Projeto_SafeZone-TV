@@ -31,7 +31,16 @@ PROTOCOLO DE COMANDOS  app -> central   (a implementar no firmware ESP32)
                               responde EVENTO:CFG_INVALIDO (sem ACK).
     BUZZER:ON | BUZZER:OFF    liga/desliga o aviso prévio de 3 bipes.
     BYPASS:ON | BYPASS:OFF    Modo Pais: com ON a central NÃO desliga a TV.
-  O app reenvia os três comandos sempre que (re)conecta, para a central
+    CAL1M | CAL3M             calibração da distância na central (ESP32): a tag
+                              fica parada a 1 m / 3 m e a central mede por 8 s.
+                              Respostas: EVENTO:CAL_INICIO|CM:<cm>,
+                              EVENTO:CAL1M|RSSI_MEDIO:<dBm>,
+                              EVENTO:CALDIST|CM:<cm>|RSSI_MEDIO:<dBm>|N:<n>,
+                              EVENTO:CAL_ATUAL|RSSI_1M:<dBm>|N:<n>,
+                              EVENTO:CAL_FALHOU|MSG:<motivo>.
+                              (CM/RSSI_MEDIO, e não DIST/RSSI, para não
+                              virarem leituras de distância.)
+  O app reenvia os três primeiros comandos sempre que (re)conecta, para a central
   ficar sincronizada com o dashboard. Um firmware que não conhece os
   comandos deve simplesmente ignorar a linha.
 
@@ -108,6 +117,8 @@ MAX_LOG = 200
 PORTA_SIMULADA = "SIMULADOR"
 ESPERA_RESET_UNO_S = 2.0        # abrir a porta reseta o Uno (DTR)
 ESPERA_ACK_S = 3.0              # prazo para a central responder ACK:<TIPO>
+ESPERA_CAL_INICIO_S = 5.0       # prazo para a central começar a calibração
+ESPERA_CAL_FIM_S = 20.0         # prazo para terminar (a central mede por 8 s)
 JANELA_GRAFICO_S = 120          # gráfico de distância mostra os últimos 2 min
 SALVAR_A_CADA_S = 5             # contadores vão para o banco a cada 5 s
 MAX_TENTATIVAS_PIN = 5          # erros seguidos antes de bloquear o PIN
@@ -149,6 +160,13 @@ dados_sistema = {
     "ultima_linha_ts": None,        # epoch da última linha recebida
     "ultima_dist_ts": None,         # epoch da última DIST recebida
     "historico_log": [],            # [{"data","hora","msg"}], mais recente primeiro
+    # Calibração da distância na central (CAL1M / CAL3M)
+    "cal_estado": None,             # None | enviado | medindo | ok | falhou (status: + sem_resposta)
+    "cal_ponto_cm": None,           # 100 ou 300: ponto sendo medido
+    "cal_msg": None,                # motivo de falha informado pela central
+    "cal_ts": None,                 # epoch do envio / do início da medição
+    "cal_rssi_1m": None,            # RSSI a 1 m em uso na central (dBm)
+    "cal_n": None,                  # fator N do ambiente em uso na central
 }
 
 # Conexão serial atual (protegida por serial_lock)
@@ -282,7 +300,8 @@ def parse_linha(linha):
 
     Campos ausentes ou inválidos ficam None. A ordem dos campos não importa.
     """
-    r = {"tipo": None, "dist_cm": None, "tv": None, "ir": None, "batt": None, "rssi": None, "ack": None}
+    r = {"tipo": None, "dist_cm": None, "tv": None, "ir": None, "batt": None, "rssi": None, "ack": None,
+         "cm": None, "rssi_medio": None, "rssi_1m": None, "n_exp": None, "msg": None}
     for parte in linha.strip().split("|"):
         parte = parte.strip()
         if parte.upper() == "STATUS":
@@ -309,6 +328,17 @@ def parse_linha(linha):
                 r["rssi"] = int(float(valor))
             elif chave == "ACK":
                 r["ack"] = valor.upper()             # CFG | BUZZER | BYPASS
+            # Campos da calibração da distância (CAL1M / CAL3M)
+            elif chave == "CM":
+                r["cm"] = int(float(valor))
+            elif chave == "RSSI_MEDIO":
+                r["rssi_medio"] = int(float(valor))
+            elif chave == "RSSI_1M":
+                r["rssi_1m"] = int(float(valor))
+            elif chave == "N":
+                r["n_exp"] = round(float(valor), 2)
+            elif chave == "MSG":
+                r["msg"] = valor
         except ValueError:
             pass  # campo corrompido: ignora só ele
     return r
@@ -353,6 +383,26 @@ def processar_linha(linha, agora=None):
         if p["ack"] in ("CFG", "BUZZER", "BYPASS"):
             confirmacoes["ack"][p["ack"]] = agora
             logs.append(f"Central confirmou o comando {p['ack']}.")
+
+        # Calibração da distância (a central mede; o app mostra o resultado)
+        if p["tipo"] == "CAL_INICIO":
+            d.update(cal_estado="medindo", cal_ponto_cm=p["cm"], cal_msg=None, cal_ts=agora)
+            logs.append(f"Calibração: medindo o sinal da tag a {p['cm']} cm (deixe a tag parada)...")
+        elif p["tipo"] == "CAL1M":
+            d.update(cal_estado="ok", cal_rssi_1m=p["rssi_medio"])
+            logs.append(f"Calibração a 1 m concluída: RSSI {p['rssi_medio']} dBm. "
+                        "Agora coloque a tag a 3 m e meça de novo.")
+        elif p["tipo"] == "CALDIST":
+            d.update(cal_estado="ok", cal_n=p["n_exp"])
+            logs.append(f"Calibração a {p['cm']} cm concluída: fator do ambiente N = {p['n_exp']}.")
+        elif p["tipo"] == "CAL_FALHOU":
+            d.update(cal_estado="falhou", cal_msg=p["msg"])
+            logs.append(f"Calibração falhou: {p['msg'] or 'motivo não informado'}.")
+        if p["tipo"] in ("CAL_ATUAL", "CAL1M", "CALDIST"):
+            if p["rssi_1m"] is not None:
+                d["cal_rssi_1m"] = p["rssi_1m"]
+            if p["n_exp"] is not None:
+                d["cal_n"] = p["n_exp"]
 
         # Regra 2 - Eventos de histerese (a decisão é da central; o app registra)
         if p["tipo"] == "PERIGO":
@@ -747,6 +797,8 @@ def status():
     d["ultima_dist_ha_s"] = round(agora - d["ultima_dist_ts"], 1) if d["ultima_dist_ts"] else None
     d["modo_simulacao"] = MODO_SIMULACAO
     d["confirmacao"] = {t: status_confirmacao(t, agora) for t in ("CFG", "BUZZER", "BYPASS")}
+    d["cal_estado"] = estado_calibracao(d, agora)
+    d.pop("cal_ts", None)
     d["bateria_baixa"] = BATERIA_BAIXA
     return jsonify(d)
 
@@ -865,6 +917,36 @@ def calibrar():
     enviar_cfg()
     salvar_estado()
     return jsonify({"sucesso": True, "limite_vermelho": red, "limite_verde": green})
+
+
+def estado_calibracao(d, agora):
+    """Estado da calibração; vira "sem_resposta" se a central não responder no prazo."""
+    prazo = {"enviado": ESPERA_CAL_INICIO_S, "medindo": ESPERA_CAL_FIM_S}.get(d["cal_estado"])
+    if prazo is not None and d["cal_ts"] is not None and agora - d["cal_ts"] > prazo:
+        return "sem_resposta"
+    return d["cal_estado"]
+
+
+@app.route("/api/calibrar_distancia", methods=["POST"])
+def calibrar_distancia():
+    """Pede à central para medir o sinal da tag a 1 m (CAL1M) ou a 3 m (CAL3M)."""
+    ponto = str((request.get_json(silent=True) or {}).get("ponto", "")).strip()
+    comando = {"100": "CAL1M", "300": "CAL3M"}.get(ponto)
+    if comando is None:
+        return jsonify({"sucesso": False, "erro": "Ponto inválido: use 100 (1 m) ou 300 (3 m)."}), 400
+    agora = time.time()
+    with estado_lock:
+        d = dados_sistema
+        if d["status_conexao"] != "Conectado":
+            return jsonify({"sucesso": False, "erro": "Conecte a central antes de calibrar."}), 409
+        if estado_calibracao(d, agora) in ("enviado", "medindo"):
+            return jsonify({"sucesso": False, "erro": "Já há uma medição em andamento. Aguarde."}), 409
+        d.update(cal_estado="enviado", cal_ponto_cm=int(ponto), cal_msg=None, cal_ts=agora)
+    if not enviar_comando(comando):
+        with estado_lock:
+            dados_sistema.update(cal_estado="falhou", cal_msg="não foi possível enviar o comando à central")
+        return jsonify({"sucesso": False, "erro": "Falha ao enviar o comando à central."}), 500
+    return jsonify({"sucesso": True, "comando": comando})
 
 
 @app.route("/api/historico_distancia")

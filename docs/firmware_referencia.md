@@ -16,9 +16,25 @@ O firmware usado na central ESP32 está em [firmware/central_safezone/central_sa
 Limites padrão da central: **RED = 250 cm, GREEN = 350 cm**, os mesmos padrões do dashboard. O dashboard envia `CFG` ao (re)conectar, então o valor em vigor é sempre o do dashboard; o maior que ele envia (calibração 350 + Perfil Noturno) é RED=400/GREEN=500, dentro da faixa aceita.
 
 Linhas e comandos extras do firmware, que o dashboard ignora sem efeito colateral:
-- Linhas: `EVENTO:INICIO`, `EVENTO:IR_ATUAL`, `EVENTO:TAG_OK`, `EVENTO:TAG_PERDIDA`, `EVENTO:APRENDER_INICIO`, `EVENTO:APRENDIDO`, `EVENTO:APRENDER_FALHOU`, `EVENTO:TESTE_IR`, `EVENTO:IR_PADRAO`, `EVENTO:CAL1M` (o campo `RSSI:` dela atualiza o RSSI mostrado), `EVENTO:CAL1M_FALHOU`, `EVENTO:CFG_INVALIDO`.
-- Comandos (pelo monitor serial): `CAL1M` (grava o RSSI atual como RSSI a 1 m), `TVSTATE:ON/OFF` e os comandos de IR abaixo.
+- Linhas: `EVENTO:INICIO`, `EVENTO:IR_ATUAL`, `EVENTO:TAG_OK`, `EVENTO:TAG_PERDIDA`, `EVENTO:APRENDER_INICIO`, `EVENTO:APRENDIDO`, `EVENTO:APRENDER_FALHOU`, `EVENTO:TESTE_IR`, `EVENTO:IR_PADRAO`, `EVENTO:CAL_INICIO`, `EVENTO:CAL1M`, `EVENTO:CALDIST`, `EVENTO:CAL_ATUAL`, `EVENTO:CAL_FALHOU`, `EVENTO:CFG_INVALIDO`. As linhas de calibração usam `CM:` e `RSSI_MEDIO:` (não `DIST:`/`RSSI:`) para o dashboard não confundi-las com leituras.
+- Comandos (pelo monitor serial): os de calibração e de IR abaixo, e `TVSTATE:ON/OFF`.
 - Linhas de IR: `EVENTO:IR_ATUAL|PROTO|OFF|ON|REP`, `EVENTO:IR_PRESET`, `EVENTO:APRENDER_IGNORADO`, `EVENTO:IR_PRESET_INVALIDO`, `EVENTO:IRREP_INVALIDO`.
+
+### Calibração da distância
+
+A central converte o RSSI em distância pelo modelo `RSSI = RSSI_1M - 10·N·log10(d)`. Os dois números dependem da tag e da sala, por isso são calibrados no local e ficam gravados na placa.
+
+| Comando | O que faz |
+|---|---|
+| `CAL1M` | com a tag **parada a 1 m**, mede por 8 s e grava o `RSSI_1M` |
+| `CAL3M` | com a tag **parada a 3 m**, mede por 8 s e calcula o fator `N` da sala (aceito entre 1,5 e 5,0) |
+| `CALDIST:<cm>` | igual ao `CAL3M`, numa distância à escolha (150 a 600 cm) |
+| `CALINFO` | mostra `EVENTO:CAL_ATUAL\|RSSI_1M\|N` (também aparece ao ligar) |
+| `CALRESET` | volta ao padrão (`RSSI_1M` = -59, `N` = 2,5) |
+
+Pelo dashboard: aba **Ajustes → Calibração da distância (tag)**, botões "Medir a 1 m" e "Medir a 3 m". A tela mostra o andamento e os valores em uso. Pelo Monitor Serial, use os comandos acima.
+
+Faça sempre o `CAL1M` primeiro e depois o `CAL3M`. Se refizer o `CAL1M`, refaça o `CAL3M`. Durante a medição os LEDs piscam e a central não lê outros comandos.
 
 ### Códigos IR da TV
 

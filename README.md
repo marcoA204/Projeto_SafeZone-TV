@@ -84,13 +84,14 @@ EVENTO:SEGURA|DIST:190|IR:RELIGAR         central religou a TV
 
 ## Protocolo de comandos: app → central
 
-Cada comando é uma linha ASCII terminada em `\n`. O app reenvia os três ao conectar e ao reconectar.
+Cada comando é uma linha ASCII terminada em `\n`. O app reenvia `CFG`, `BUZZER` e `BYPASS` ao conectar e ao reconectar.
 
 | Comando | Quando é enviado | O que a central deve fazer |
 |---|---|---|
 | `CFG:RED=<cm>;GREEN=<cm>` | calibração ou Perfil Noturno | `DIST < RED` desliga a TV; `DIST > GREEN` religa; entre os dois, mantém o estado |
 | `BUZZER:ON` / `BUZZER:OFF` | toggle "Aviso Prévio" | liga ou desliga os 3 bipes antes de desligar |
 | `BYPASS:ON` / `BYPASS:OFF` | Modo Pais (expira em 1 h) | com `ON`, não desliga a TV |
+| `CAL1M` / `CAL3M` | Ajustes → Calibração da distância ("Medir a 1 m" / "Medir a 3 m") | mede o sinal da tag parada por 8 s e responde `EVENTO:CAL_INICIO`, `EVENTO:CAL1M` ou `EVENTO:CALDIST`, e `EVENTO:CAL_ATUAL` (ou `EVENTO:CAL_FALHOU`). Ver [docs/firmware_referencia.md](docs/firmware_referencia.md) |
 
 **Confirmação (opcional), central → app:** depois de aplicar um comando, a central responde `ACK:CFG`, `ACK:BUZZER` ou `ACK:BYPASS`. O dashboard mostra "✔ Confirmado pela central" e o Pre-Flight só dá PASS em Configuração com o ACK. Sem ACK, nada quebra: aparece "sem confirmação".
 

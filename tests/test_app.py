@@ -360,5 +360,65 @@ class TestEtapa2(unittest.TestCase):
             self.assertAlmostEqual(rssi_para_distancia_cm(distancia_para_rssi(cm)), cm, places=3)
 
 
+
+class TestCalibracaoDistancia(unittest.TestCase):
+    """Calibração da distância pela tela (CAL1M / CAL3M na central)."""
+
+    def setUp(self):
+        resetar_estado()
+        A.MODO_SIMULACAO = True
+        self.c = A.app.test_client()
+
+    def tearDown(self):
+        A.desconectar(registrar=False)
+
+    def test_linhas_de_calibracao_nao_viram_leitura(self):
+        for linha in ("EVENTO:CAL_INICIO|CM:300|MSG:deixe a tag parada",
+                      "EVENTO:CALDIST|CM:300|RSSI_MEDIO:-90|N:2.31|AMOSTRAS:55"):
+            p = A.parse_linha(linha)
+            self.assertIsNone(p["dist_cm"])
+            self.assertIsNone(p["rssi"])
+        p = A.parse_linha("EVENTO:CALDIST|CM:300|RSSI_MEDIO:-90|N:2.31|AMOSTRAS:55")
+        self.assertEqual((p["cm"], p["rssi_medio"], p["n_exp"]), (300, -90, 2.31))
+
+    def test_estado_acompanha_a_central(self):
+        A.processar_linha("EVENTO:CAL_INICIO|CM:100|MSG:deixe a tag parada")
+        self.assertEqual(A.dados_sistema["cal_estado"], "medindo")
+        A.processar_linha("EVENTO:CAL1M|RSSI_MEDIO:-77|AMOSTRAS:60")
+        A.processar_linha("EVENTO:CAL_ATUAL|RSSI_1M:-77|N:2.50")
+        d = A.dados_sistema
+        self.assertEqual((d["cal_estado"], d["cal_rssi_1m"], d["cal_n"]), ("ok", -77, 2.5))
+        A.processar_linha("EVENTO:CAL_FALHOU|MSG:tag nao detectada")
+        self.assertEqual((d["cal_estado"], d["cal_msg"]), ("falhou", "tag nao detectada"))
+        self.assertFalse(d["tag_conectada"])          # calibração não é heartbeat da tag
+        self.assertEqual(len(A.historico_dist), 0)    # nem ponto no gráfico
+
+    def test_rota_valida_ponto_e_conexao(self):
+        self.assertEqual(self.c.post("/api/calibrar_distancia", json={"ponto": 200}).status_code, 400)
+        r = self.c.post("/api/calibrar_distancia", json={"ponto": 100})
+        self.assertEqual(r.status_code, 409)          # desconectado
+        self.assertIn("Conecte", r.json["erro"])
+
+    def test_sem_resposta_da_central(self):
+        A.dados_sistema.update(cal_estado="enviado", cal_ts=time.time() - 10)
+        self.assertEqual(self.c.get("/api/status").json["cal_estado"], "sem_resposta")
+
+    def test_fluxo_com_simulador(self):
+        self.c.post("/api/conectar", json={"porta": "SIMULADOR"})
+        self.assertTrue(esperar(lambda: A.dados_sistema["ultimo_cfg_ok"] is True))
+        self.c.post("/api/sim", json={"distancia": 100})
+        r = self.c.post("/api/calibrar_distancia", json={"ponto": 100})
+        self.assertTrue(r.json["sucesso"])
+        # Segundo pedido durante a medição é recusado
+        self.assertEqual(self.c.post("/api/calibrar_distancia", json={"ponto": 300}).status_code, 409)
+        self.assertTrue(esperar(lambda: A.dados_sistema["cal_rssi_1m"] == -59))
+        self.assertTrue(esperar(lambda: A.dados_sistema["cal_estado"] == "ok"))
+
+        self.c.post("/api/sim", json={"distancia": 300})
+        self.c.post("/api/calibrar_distancia", json={"ponto": 300})
+        self.assertTrue(esperar(lambda: A.dados_sistema["cal_n"] not in (None, 2.0)))
+        self.assertAlmostEqual(A.dados_sistema["cal_n"], 2.0, delta=0.2)   # FATOR_AMBIENTE do simulador
+
+
 if __name__ == "__main__":
     unittest.main()
