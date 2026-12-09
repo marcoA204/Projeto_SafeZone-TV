@@ -97,6 +97,8 @@ class SerialSimulada:
         self.buzzer = True
         self.bypass = False
         self.tv_ligada = True
+        self.cal_rssi_1m = RSSI_1M     # calibração da distância (CAL1M / CAL3M)
+        self.cal_n = FATOR_AMBIENTE
         self._janela_rssi = deque(maxlen=JANELA_FILTRO)  # filtro de média móvel
         self._vermelha_desde = None   # início da permanência na Zona Vermelha
 
@@ -177,8 +179,31 @@ class SerialSimulada:
             elif cmd in ("BYPASS:ON", "BYPASS:OFF"):
                 self.bypass = cmd.endswith("ON")
                 self._publicar("ACK:BYPASS")
+            elif cmd in ("CAL1M", "CAL3M"):
+                cm = 100 if cmd == "CAL1M" else 300
+                self._publicar(f"EVENTO:CAL_INICIO|CM:{cm}|MSG:deixe a tag parada")
+                # A central real mede por 8 s; aqui, 1 s basta para a demo
+                t = threading.Timer(1.0, self._concluir_calibracao, args=(cm,))
+                t.daemon = True
+                t.start()
         except (ValueError, KeyError):
             pass  # firmware ignora comando malformado (sem ACK)
+
+    def _concluir_calibracao(self, cm):
+        """Mesma conta do firmware: CAL1M grava o RSSI a 1 m; CAL3M calcula N."""
+        rssi = int(round(distancia_para_rssi(self.distancia_cm)))
+        if cm == 100:
+            self.cal_rssi_1m = rssi
+            self._publicar(f"EVENTO:CAL1M|RSSI_MEDIO:{rssi}|AMOSTRAS:40")
+        else:
+            n = (self.cal_rssi_1m - rssi) / (10 * math.log10(cm / 100))
+            if not 1.5 <= n <= 5.0:
+                self._publicar(f"EVENTO:CAL_FALHOU|RSSI_MEDIO:{rssi}|N:{n:.2f}"
+                               "|MSG:N fora de 1.5-5.0; faca o CAL1M antes e confira a distancia")
+                return
+            self.cal_n = n
+            self._publicar(f"EVENTO:CALDIST|CM:{cm}|RSSI_MEDIO:{rssi}|N:{n:.2f}|AMOSTRAS:40")
+        self._publicar(f"EVENTO:CAL_ATUAL|RSSI_1M:{self.cal_rssi_1m}|N:{self.cal_n:.2f}")
 
     def _distancia_auto(self):
         """Interpola a distância conforme o ROTEIRO_AUTO (cíclico)."""

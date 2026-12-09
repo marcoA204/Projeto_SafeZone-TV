@@ -202,6 +202,29 @@
                 <p id="erro-calibracao" class="erro-texto"></p>
             </div>
 
+            <!-- Calibração da distância: a central mede o sinal da tag (CAL1M / CAL3M) -->
+            <div class="log-title" style="margin-top: 15px;">CALIBRAÇÃO DA DISTÂNCIA (TAG)</div>
+            <div class="switch-card" style="flex-direction: column; align-items: stretch; gap: 10px;">
+                <div class="switch-info">
+                    <h4>Ensinar a central a medir a distância</h4>
+                    <p>1) Deixe a tag parada a 1 m da central e clique em "Medir a 1 m".
+                        2) Depois, com a tag parada a 3 m, clique em "Medir a 3 m". Cada medição leva 8 s.</p>
+                </div>
+                <div style="display: flex; gap: 8px;">
+                    <button id="btn-cal-100" class="btn-primary"
+                        style="flex: 1; padding: 10px; border-radius: 8px; font-size: 12px;"
+                        onclick="calibrarDistancia(100)">📏 Medir a 1 m</button>
+                    <button id="btn-cal-300" class="btn-primary"
+                        style="flex: 1; padding: 10px; border-radius: 8px; font-size: 12px;"
+                        onclick="calibrarDistancia(300)">📏 Medir a 3 m</button>
+                </div>
+                <!-- Valores em uso na central (EVENTO:CAL_ATUAL) -->
+                <p style="color: #94a3b8; font-size: 11px; margin: 0;">
+                    Sinal a 1 m: <b id="cal-rssi-1m">--</b> · Fator do ambiente (N): <b id="cal-n">--</b>
+                </p>
+                <p id="cal-status" class="confirmacao"></p>
+            </div>
+
             <!-- Perfil Noturno -->
             <div class="log-title" style="margin-top: 15px;">SAÚDE VISUAL AVANÇADA</div>
             <div class="switch-card">

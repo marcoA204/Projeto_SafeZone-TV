@@ -40,7 +40,10 @@
 //         TESTIR (envia o codigo de DESLIGAR) | TESTON (envia o de LIGAR)
 //         LEARN (aprende 1 botao p/ ligar e desligar) | LEARNOFF | LEARNON
 //         IRREP:0..3 (repeticoes do sinal) | RESETIR (volta ao perfil LG)
-//   Outros: CAL1M | TVSTATE:ON / TVSTATE:OFF | BUZZER:ON / BUZZER:OFF
+//   Calibracao da distancia (tag PARADA, mede por 8 s):
+//         CAL1M (tag a 1 m) e depois CAL3M (tag a 3 m) | CALDIST:<cm> (150-600)
+//         CALINFO (mostra os valores) | CALRESET (volta ao padrao)
+//   Outros: TVSTATE:ON / TVSTATE:OFF | BUZZER:ON / BUZZER:OFF
 //           BYPASS:ON / BYPASS:OFF | CFG:RED=250;GREEN=350
 //
 // TV LG: o "Magic Remote" (controle de apontar) fala por Bluetooth/RF e
@@ -68,7 +71,9 @@ const int PIN_LEARN      = 0;   // botao BOOT
 // ---------- Configuracao ----------
 const long   BAUD            = 9600;   // mesmo baud do app.py (mude aqui se o app mudar)
 const char*  TAG_NAME        = "SAFEZONE-TAG";
-const float  N_EXP           = 2.5;    // expoente de perda (ambiente interno ~2.0-3.0)
+const float  N_PADRAO        = 2.5;    // expoente de perda padrao (calibre com CAL3M)
+const int    TXPOW_PADRAO    = -59;    // RSSI a 1 m padrao (calibre com CAL1M)
+const int    CAL_SEGUNDOS    = 8;      // tempo de medicao de cada ponto da calibracao
 const int    AVG_SAMPLES     = 8;      // tamanho da media movel
 const unsigned long TAG_LOST_MS   = 5000;  // sem ver a tag por 5 s => "longe"
 const unsigned long IR_COOLDOWN_MS= 4000;  // intervalo minimo entre envios IR
@@ -104,7 +109,11 @@ BLEScan* pScan;
 int      irType, irBits, irRepeats = 0;
 uint64_t irOff, irOn;            // codigo para desligar / para religar
 int      redCm = 250, greenCm = 350;
-int      txPower = -59;          // RSSI medido a 1 m (calibre com CAL1M)
+int      txPower = TXPOW_PADRAO; // RSSI medido a 1 m (CAL1M)
+float    nExp = N_PADRAO;        // expoente de perda do ambiente (CAL3M / CALDIST)
+volatile bool calibrando = false;
+volatile long calSoma = 0;
+volatile int  calAmostras = 0;
 bool     buzzerOn = true, bypass = false;
 
 bool     tvLigada = true;        // assume TV ligada ao iniciar (TVSTATE:OFF corrige)
@@ -189,7 +198,8 @@ void loadConfig() {
   irRepeats = prefs.getInt("irRep", 0);
   redCm   = prefs.getInt("red", 250);
   greenCm = prefs.getInt("green", 350);
-  txPower = prefs.getInt("txPow", -59);
+  txPower = prefs.getInt("txPow", TXPOW_PADRAO);
+  nExp    = prefs.getFloat("nExp", N_PADRAO);
   buzzerOn= prefs.getBool("buzzer", true);
 }
 
@@ -207,6 +217,7 @@ class TagCallback : public BLEAdvertisedDeviceCallbacks {
       rssiIdx = (rssiIdx + 1) % AVG_SAMPLES;
       if (rssiCount < AVG_SAMPLES) rssiCount++;
       lastSeen = millis();
+      if (calibrando) { calSoma += dev.getRSSI(); calAmostras++; }
     }
   }
 };
@@ -219,9 +230,64 @@ int avgRssi() {
 }
 
 int distanciaCm(int rssi) {
-  float d = pow(10.0f, (txPower - rssi) / (10.0f * N_EXP)); // metros
+  float d = pow(10.0f, (txPower - rssi) / (10.0f * nExp)); // metros
   int cm = (int)(d * 100.0f);
   return constrain(cm, 20, 999);
+}
+
+// ---------- Calibracao da distancia ----------
+// Modelo: RSSI = RSSI_1M - 10*N*log10(d). CAL1M mede o RSSI_1M; CAL3M (ou
+// CALDIST) mede o RSSI numa distancia conhecida e calcula o N da sala:
+//   N = (RSSI_1M - RSSI_d) / (10 * log10(d em metros))
+// Obs.: os eventos usam CM: e RSSI_MEDIO: (e nao DIST:/RSSI:) para o
+// dashboard nao confundir a calibracao com uma leitura de distancia.
+void imprimirCal() {
+  Serial.printf("EVENTO:CAL_ATUAL|RSSI_1M:%d|N:%.2f\n", txPower, nExp);
+}
+
+// Mede o RSSI medio da tag por CAL_SEGUNDOS (LEDs piscando). false = sem tag
+bool medirRssiCal(int &media, int &amostras) {
+  calSoma = 0; calAmostras = 0; calibrando = true;
+  for (int i = 0; i < CAL_SEGUNDOS; i++) {
+    digitalWrite(PIN_LED_AZUL, i % 2); digitalWrite(PIN_LED_AMARELO, !(i % 2));
+    pScan->start(1, false);
+    pScan->clearResults();
+  }
+  calibrando = false;
+  digitalWrite(PIN_LED_AZUL, LOW); digitalWrite(PIN_LED_AMARELO, LOW);
+  amostras = calAmostras;
+  if (amostras < 5) return false;
+  media = (int)lround((double)calSoma / amostras);
+  return true;
+}
+
+void calibrar(int distCm) {
+  Serial.printf("EVENTO:CAL_INICIO|CM:%d|MSG:deixe a tag parada por %d s\n", distCm, CAL_SEGUNDOS);
+  int media = 0, amostras = 0;
+  if (!medirRssiCal(media, amostras)) {
+    Serial.println("EVENTO:CAL_FALHOU|MSG:tag nao detectada (ligada e perto?)");
+    beep(500);
+    return;
+  }
+  if (distCm == 100) {
+    txPower = media;
+    prefs.putInt("txPow", txPower);
+    Serial.printf("EVENTO:CAL1M|RSSI_MEDIO:%d|AMOSTRAS:%d|MSG:agora coloque a tag a 3 m e envie CAL3M\n",
+                  media, amostras);
+  } else {
+    float n = (txPower - media) / (10.0f * log10f(distCm / 100.0f));
+    if (n < 1.5f || n > 5.0f) {
+      Serial.printf("EVENTO:CAL_FALHOU|RSSI_MEDIO:%d|N:%.2f|MSG:N fora de 1.5-5.0; faca o CAL1M antes e confira a distancia\n",
+                    media, n);
+      beep(500);
+      return;
+    }
+    nExp = n;
+    prefs.putFloat("nExp", nExp);
+    Serial.printf("EVENTO:CALDIST|CM:%d|RSSI_MEDIO:%d|N:%.2f|AMOSTRAS:%d\n", distCm, media, nExp, amostras);
+  }
+  imprimirCal();
+  beep(150);
 }
 
 // ---------- Aprendizado do controle ----------
@@ -343,7 +409,19 @@ void handleCmd(String c) {
     if (n >= 0 && n <= 3) { irRepeats = n; prefs.putInt("irRep", n); imprimirIR("EVENTO:IR_ATUAL"); }
     else Serial.println("EVENTO:IRREP_INVALIDO|MSG:use 0 a 3");
   }
-  else if (c == "CAL1M")   { if (rssiCount) { txPower = avgRssi(); prefs.putInt("txPow", txPower); Serial.print("EVENTO:CAL1M|RSSI:"); Serial.println(txPower); } else Serial.println("EVENTO:CAL1M_FALHOU|MSG:tag nao detectada"); }
+  else if (c == "CAL1M")    calibrar(100);
+  else if (c == "CAL3M")    calibrar(300);
+  else if (c.startsWith("CALDIST:")) {
+    int cm = c.substring(8).toInt();
+    if (cm >= 150 && cm <= 600) calibrar(cm);
+    else Serial.println("EVENTO:CAL_FALHOU|MSG:use CALDIST:150 a CALDIST:600");
+  }
+  else if (c == "CALINFO")  imprimirCal();
+  else if (c == "CALRESET") {
+    txPower = TXPOW_PADRAO; nExp = N_PADRAO;
+    prefs.remove("txPow"); prefs.remove("nExp");
+    imprimirCal();
+  }
   else if (c == "TVSTATE:ON")  tvLigada = true;
   else if (c == "TVSTATE:OFF") tvLigada = false;
   else if (c == "BUZZER:ON")   { buzzerOn = true;  prefs.putBool("buzzer", true);  Serial.println("ACK:BUZZER"); }
@@ -390,6 +468,7 @@ void setup() {
 
   Serial.println("EVENTO:INICIO|MSG:SafeZone central pronta");
   imprimirIR("EVENTO:IR_ATUAL");
+  imprimirCal();
   beep(100);
   delay(300);
   sinalizarPerfil();      // 1 = LG, 2 = LG_DISCRETO, 3 = SAMSUNG, 4 longas = aprendido
